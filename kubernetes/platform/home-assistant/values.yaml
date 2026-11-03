@@ -1,5 +1,8 @@
 domain: ruddenchaux.xyz
-image: ghcr.io/home-assistant/home-assistant:2026.1.0
+image: ghcr.io/home-assistant/home-assistant:2026.10.4
+hassOpenid:
+  # Release tag of cavefire/hass-openid. Changing it reinstalls the integration.
+  version: "1.4.0"
 codeServer:
   image: ghcr.io/coder/code-server:4.99.3
 storage:

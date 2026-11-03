@@ -1,6 +1,6 @@
 ---
-# Init container downloads the hass-openid custom integration from GitHub.
-# This is idempotent: skips download if files already exist on the PVC.
+# Init container installs the hass-openid custom integration from a pinned GitHub release.
+# Idempotent per version: reinstalls only when manifest.json differs from .Values.hassOpenid.version.
 # Source: https://github.com/cavefire/hass-openid
 apiVersion: apps/v1
 kind: Deployment
@@ -42,15 +42,19 @@ spec:
             - |
               set -e
               TARGET=/config/custom_components/openid
-              if [ -f "${TARGET}/__init__.py" ]; then
-                echo "hass-openid already installed, skipping"
+              WANT="{{ .Values.hassOpenid.version }}"
+              HAVE=$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "${TARGET}/manifest.json" 2>/dev/null || true)
+              if [ -f "${TARGET}/__init__.py" ] && [ "${HAVE}" = "${WANT}" ]; then
+                echo "hass-openid ${HAVE} already installed, skipping"
                 exit 0
               fi
-              mkdir -p "${TARGET}"
-              wget -qO- "https://github.com/cavefire/hass-openid/archive/refs/heads/main.tar.gz" \
+              echo "hass-openid: installed='${HAVE:-none}', wanted='${WANT}', installing"
+              wget -qO- "https://github.com/cavefire/hass-openid/archive/refs/tags/${WANT}.tar.gz" \
                 | tar -xz -C /tmp/
-              cp -r /tmp/hass-openid-main/custom_components/openid/. "${TARGET}/"
-              echo "hass-openid installed from cavefire/hass-openid"
+              rm -rf "${TARGET}"
+              mkdir -p "${TARGET}"
+              cp -r "/tmp/hass-openid-${WANT}/custom_components/openid/." "${TARGET}/"
+              echo "hass-openid ${WANT} installed from cavefire/hass-openid"
           volumeMounts:
             - name: ha-config
               mountPath: /config
