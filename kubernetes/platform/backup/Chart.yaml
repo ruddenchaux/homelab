@@ -1,0 +1,4 @@
+apiVersion: v2
+name: backup
+description: Bottega application snapshots and Internxt replication
+version: 0.1.0

@@ -1,0 +1,51 @@
+images:
+  restic: docker.io/restic/restic:0.18.1
+  rclone: docker.io/rclone/rclone:1.76.1
+  postgres: docker.io/library/postgres:17-alpine
+  mariadb: docker.io/library/mariadb:11
+  python: docker.io/library/python:3.13-alpine
+
+# local-path requests are advisory. All workers share Proxmox datapool.
+local:
+  worker: k8s-worker-03
+  size: 250Gi
+cloud:
+  enabled: true
+  repository: rclone:internxt:homelab/bottega
+  schedule: "35 4,10,16,22 * * *"
+  # The initial photo upload may take many hours. Other apps keep replicating.
+  photoSchedule: "5 4,10,16,22 * * *"
+
+# UTC. Jobs with a DB and claims include files once per day.
+sources:
+  authentik:
+    minute: 0
+    postgres: {user: authentik, database: authentik, secret: authentik-credentials, key: AUTHENTIK_POSTGRESQL__PASSWORD}
+    secrets: [authentik-credentials]
+  ghostfolio:
+    minute: 5
+    postgres: {user: ghostfolio, database: ghostfolio-db, secret: ghostfolio-secrets, key: POSTGRES_PASSWORD}
+    secrets: [ghostfolio-secrets, ghostfolio-oidc]
+  paperless:
+    minute: 10
+    postgres: {user: paperless, database: paperless, secret: paperless-secrets, key: PAPERLESS_DBPASS}
+    claims: [paperless-data, paperless-media]
+    secrets: [paperless-secrets, paperless-gmail-oauth]
+  anysub:
+    minute: 15
+    mariadb: true
+    claims: [anysub-uploads]
+    secrets: [anysub-secrets]
+  immich:
+    minute: 20
+    postgres: {user: immich, database: immich, secret: immich-db-secret, key: password}
+    claims: [immich-library]
+    secrets: [immich-db-secret, immich-oidc-config]
+  home-assistant:
+    minute: 25
+    claims: [ha-config]
+    secrets: [ha-oidc-secret]
+  media:
+    minute: 30
+    claims: [bazarr-config, jellyfin-config, lidarr-config, nzbget-config, prowlarr-config, qbittorrent-config, radarr-config, readarr-config, seerr-config, sonarr-config]
+    secrets: [recyclarr-keys, nordvpn-credentials]

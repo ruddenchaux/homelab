@@ -1,0 +1,19 @@
+# Bootstrap credentials and check ZFS headroom before the first manual sync.
+# See specs/backup/recovery.md. No cascading deletion of the backup namespace.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: backup
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: {{ .Values.spec.repoURL }}
+    targetRevision: {{ .Values.spec.targetRevision }}
+    path: kubernetes/platform/backup
+  destination:
+    server: {{ .Values.spec.destination.server }}
+    namespace: backup
+  syncPolicy:
+    syncOptions:
+      - CreateNamespace=true

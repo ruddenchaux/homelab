@@ -1,0 +1,89 @@
+{{- define "backup.late" -}}
+{{- $selector := printf "{namespace=%q,cronjob=%q}" .ns .job -}}
+(time() - (kube_cronjob_status_last_successful_time{{ $selector }} or on(namespace,cronjob) kube_cronjob_created{{ $selector }}) > {{ .hours }} * 3600)
+or absent(kube_cronjob_created{{ $selector }})
+{{- end -}}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: bottega-backup
+  namespace: monitoring
+  labels: {release: monitoring}
+spec:
+  groups:
+    - name: bottega-backup
+      rules:
+        - alert: BottegaBackupJobFailed
+          expr: (kube_job_failed{condition="true",job_name=~"backup-.*"} > 0) and on(namespace,job_name) (time() - kube_job_status_start_time < 21600)
+          for: 5m
+          labels: {severity: warning}
+          annotations:
+            summary: 'Backup job {{`{{ $labels.namespace }}/{{ $labels.job_name }}`}} failed'
+            description: 'Inspect the failed pod and its init containers. Check Drive authentication before retrying replication.'
+        - alert: BottegaBackupLate
+          expr: |
+            {{- range $name, $s := .Values.sources }}
+            {{- $db := or $s.postgres $s.mariadb }}
+            {{- $hours := ternary 9 27 (and (not (empty $db)) (not $s.claims)) }}
+            {{- include "backup.late" (dict "ns" $name "job" (printf "backup-%s-daily" $name) "hours" $hours) | nindent 12 }}
+            or
+            {{- if and $s.claims $db }}
+            {{- include "backup.late" (dict "ns" $name "job" (printf "backup-%s-db" $name) "hours" 15) | nindent 12 }}
+            or
+            {{- end }}
+            {{- end }}
+            {{- if .Values.cloud.enabled }}
+            {{- include "backup.late" (dict "ns" "backup" "job" "backup-internxt" "hours" 10) | nindent 12 }}
+            or
+            {{- include "backup.late" (dict "ns" "backup" "job" "backup-internxt-immich" "hours" 10) | nindent 12 }}
+            or
+            {{- end }}
+            {{- include "backup.late" (dict "ns" "backup" "job" "backup-local-check" "hours" 192) | nindent 12 }}
+          for: 30m
+          labels: {severity: critical}
+          annotations:
+            summary: 'Missing or late {{`{{ $labels.cronjob }}`}} backup'
+            description: 'Check scheduled jobs and available ZFS space. Manual seed jobs do not update CronJob timestamps.'
+        - alert: BottegaBackupSpaceHigh
+          expr: pvc_usage_bytes{exported_namespace="backup",pvc="restic-local"} > 230 * 1024^3
+          for: 15m
+          labels: {severity: warning}
+          annotations:
+            summary: 'Local backup repository is over 230 GiB'
+            description: 'Check datapool capacity, retention and last successful Internxt copy. Local-path has no enforced quota.'
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-dashboard-bottega-backups
+  namespace: monitoring
+  labels: {grafana_dashboard: "1"}
+data:
+  bottega-backups.json: |
+    {
+      "title": "Bottega backups",
+      "uid": "bottega-backups",
+      "schemaVersion": 39,
+      "refresh": "5m",
+      "time": {"from": "now-7d", "to": "now"},
+      "panels": [
+        {
+          "type": "bargauge", "title": "Time since last successful scheduled run",
+          "gridPos": {"x":0,"y":0,"w":24,"h":10},
+          "fieldConfig": {"defaults": {"unit":"s","min":0}},
+          "targets": [{"expr":"time() - kube_cronjob_status_last_successful_time{cronjob=~\"backup-.*\"}","legendFormat":"{{`{{cronjob}}`}}","instant":true,"refId":"A"}]
+        },
+        {
+          "type": "timeseries", "title": "Local repository size",
+          "gridPos": {"x":0,"y":10,"w":12,"h":8},
+          "fieldConfig": {"defaults":{"unit":"bytes"}},
+          "targets": [{"expr":"pvc_usage_bytes{exported_namespace=\"backup\",pvc=\"restic-local\"}","legendFormat":"Local snapshots","refId":"A"}]
+        },
+        {
+          "type": "timeseries", "title": "Physical pool usage",
+          "gridPos": {"x":12,"y":10,"w":12,"h":8},
+          "fieldConfig": {"defaults":{"unit":"percentunit","min":0,"max":1}},
+          "targets": [{"expr":"zpool_allocated_bytes{pool=\"datapool\"} / zpool_size_bytes","legendFormat":"datapool","refId":"A"}]
+        }
+      ]
+    }

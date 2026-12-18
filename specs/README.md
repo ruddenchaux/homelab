@@ -55,6 +55,7 @@ running infrastructure
 - `services/_template.md` — template for specifying a newly-exposed service.
 - `services/crowdsec.md` — CrowdSec engine and Traefik bouncer (and why the
   router doesn't enforce bans).
+- `backup/strategy.md` — Bottega application backups and Internxt recovery.
 - `observability/external-checks.md` — health checks that must run from
   outside the network.
 

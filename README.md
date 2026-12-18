@@ -48,6 +48,12 @@ on WAN). `CLAUDE.md` points to `AGENTS.md` rather than duplicating it.
 - `agents/` — scoped personas (`network-planner` is read-only and proposes
   plans against `specs/`; `implementer` applies an already-approved plan).
 
+## Backups
+
+Bottega uses encrypted Restic snapshots and independent Internxt Drive copies.
+See the [backup scope](specs/backup/strategy.md) and [restore and deployment
+instructions](specs/backup/recovery.md). The media library is excluded.
+
 ## Hardware
 
 - **Server**: Dell R740xd 2U 12LFF

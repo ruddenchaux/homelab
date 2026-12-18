@@ -1,0 +1,37 @@
+---
+- name: Ensure backup namespace exists
+  ansible.builtin.command:
+    cmd: kubectl apply -f -
+    stdin: '{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"backup"}}'
+  register: backup_namespace
+  changed_when: "'unchanged' not in backup_namespace.stdout"
+
+- name: Provision separate writer, gateway, maintenance and optional Drive credentials
+  ansible.builtin.command:
+    cmd: kubectl apply --server-side --field-manager=backup-bootstrap -f -
+    stdin: "{{ manifest | to_json }}"
+  vars:
+    keys: "{{ ansible_facts['backup_keys'] }}"
+    drive: "{{ ansible_facts['backup_drive'] | default({}) }}"
+    manifest:
+      apiVersion: v1
+      kind: Secret
+      metadata:
+        namespace: "{{ item.namespace }}"
+        name: "{{ item.name }}"
+      type: Opaque
+      data: "{{ dict(item.content.keys() | zip(item.content.values() | map('b64encode'))) }}"
+    fixed:
+      - {namespace: backup, name: restic-server, content: "{{ keys.server }}"}
+      - {namespace: backup, name: restic-local, content: "{{ keys.passwords }}"}
+      - namespace: backup
+        name: restic-internxt
+        content:
+          password: "{{ keys.cloud_password }}"
+          rclone.conf: "{{ drive.config | default('') }}"
+    writers: >-
+      {{ keys.writers | dict2items(key_name='namespace', value_name='content')
+         | map('combine', {'name': 'restic-writer'}) | list }}
+  loop: "{{ fixed + writers }}"
+  when: item.name != 'restic-internxt' or drive.config is defined
+  no_log: true

@@ -1,0 +1,114 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: restic-local
+  namespace: backup
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+    helm.sh/resource-policy: keep
+spec:
+  storageClassName: local-path
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: {{ .Values.local.size }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: restic
+  namespace: backup
+spec:
+  selector: {app: restic}
+  ports:
+    - {name: https, port: 8000, targetPort: 8000}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: restic-writers
+  namespace: backup
+spec:
+  podSelector:
+    matchLabels: {app: restic}
+  policyTypes: [Ingress]
+  ingress:
+    - ports: [{port: 8000, protocol: TCP}]
+      from:
+        - namespaceSelector:
+            matchExpressions:
+              - key: kubernetes.io/metadata.name
+                operator: In
+                values: {{ keys .Values.sources | sortAlpha | toJson }}
+          podSelector:
+            matchLabels: {app: restic-writer}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: restic
+  namespace: backup
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: restic}
+  template:
+    metadata:
+      labels: {app: restic}
+    spec:
+      automountServiceAccountToken: false
+      nodeSelector:
+        kubernetes.io/hostname: {{ .Values.local.worker }}
+      securityContext:
+        runAsUser: 1009
+        runAsGroup: 1009
+        fsGroup: 1009
+        fsGroupChangePolicy: OnRootMismatch
+      initContainers:
+        - name: initialize
+          image: {{ .Values.images.restic }}
+          command: [/bin/sh, -ec]
+          args:
+            - |
+              for name in {{ keys .Values.sources | sortAlpha | join " " }}; do
+                export RESTIC_REPOSITORY=/repos/$name RESTIC_PASSWORD_FILE=/keys/$name
+                if [ ! -e "$RESTIC_REPOSITORY/config" ]; then
+                  # Never replace a partially populated or damaged repository.
+                  mkdir "$RESTIC_REPOSITORY"
+                  restic init
+                fi
+                restic cat config >/dev/null
+              done
+          volumeMounts:
+            - {name: local, mountPath: /repos}
+            - {name: keys, mountPath: /keys, readOnly: true}
+      containers:
+        - name: restic
+          image: {{ .Values.images.rclone }}
+          args:
+            - serve
+            - restic
+            - /repos
+            - --addr=:8000
+            - --cert=/tls/tls.crt
+            - --key=/tls/tls.key
+            - --htpasswd=/tls/htpasswd
+            - --private-repos
+            - --append-only
+            - --cache-objects=false
+          readinessProbe:
+            tcpSocket: {port: 8000}
+          resources:
+            requests: {memory: 128Mi, cpu: 100m}
+            limits: {memory: 1Gi}
+          volumeMounts:
+            - {name: local, mountPath: /repos}
+            - {name: tls, mountPath: /tls, readOnly: true}
+      volumes:
+        - name: local
+          persistentVolumeClaim: {claimName: restic-local}
+        - name: tls
+          secret: {secretName: restic-server}
+        - name: keys
+          secret: {secretName: restic-local}

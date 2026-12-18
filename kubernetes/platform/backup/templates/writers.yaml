@@ -1,0 +1,124 @@
+{{- range $name, $s := .Values.sources }}
+{{- $db := or $s.postgres $s.mariadb }}
+{{- $split := and $db $s.claims }}
+{{- $runs := list "daily" }}
+{{- if $split }}{{ $runs = append $runs "db" }}{{ end }}
+{{- range $run := $runs }}
+{{- $claims := ternary ($s.claims | default list) (list) (eq $run "daily") }}
+{{- $hours := "1" }}
+{{- if eq $run "db" }}{{ $hours = "7,13,19" }}
+{{- else if and $db (not $split) }}{{ $hours = "1,7,13,19" }}{{ end }}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: backup-{{ $name }}-{{ $run }}
+  namespace: {{ $name }}
+spec:
+  schedule: "{{ $s.minute }} {{ $hours }} * * *"
+  timeZone: Etc/UTC
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: {{ if and (eq $name "immich") $claims }}43200{{ else }}10800{{ end }}
+      template:
+        metadata:
+          labels: {app: restic-writer}
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          securityContext:
+            seccompProfile: {type: RuntimeDefault}
+          initContainers:
+            {{- if $db }}
+            - name: dump
+              {{- if $s.postgres }}
+              image: {{ $.Values.images.postgres }}
+              env:
+                - name: PGPASSWORD
+                  valueFrom:
+                    secretKeyRef: {name: {{ $s.postgres.secret }}, key: {{ $s.postgres.key }}}
+              command: ["/bin/sh", "-ec"]
+              args:
+                - |
+                  umask 077
+                  pg_dump -w -h {{ $name }}-postgresql -U {{ $s.postgres.user }} -Fc -Z0 -f /stage/dump.pg {{ $s.postgres.database }}
+                  pg_restore --list /stage/dump.pg >/dev/null
+              {{- else }}
+              image: {{ $.Values.images.mariadb }}
+              env:
+                - name: MYSQL_PWD
+                  valueFrom:
+                    secretKeyRef: {name: anysub-secrets, key: MARIADB_PASSWORD}
+              command: ["/bin/sh", "-ec"]
+              args:
+                - |
+                  umask 077
+                  mariadb-dump -h mariadb -u anysub --single-transaction --quick --no-tablespaces anysub > /stage/dump.sql
+                  test -s /stage/dump.sql
+              {{- end }}
+              volumeMounts:
+                - {name: stage, mountPath: /stage}
+            {{- end }}
+            - name: stage
+              image: {{ $.Values.images.python }}
+              command: [python3, -c]
+              args:
+                - |
+{{ $.Files.Get "files/stage.py" | indent 18 }}
+              env:
+                - {name: SOURCE, value: {{ $name }}}
+              volumeMounts:
+                - {name: stage, mountPath: /stage}
+                {{- range $secret := $s.secrets }}
+                - {name: {{ $secret }}, mountPath: /credentials/{{ $secret }}, readOnly: true}
+                {{- end }}
+                {{- range $claims }}
+                - {name: {{ . }}, mountPath: /claims/{{ . }}, readOnly: true}
+                {{- end }}
+          containers:
+            - name: backup
+              image: {{ $.Values.images.restic }}
+              command: [/bin/sh, -ec]
+              args:
+                - |
+                  export RESTIC_REST_USERNAME=$(cat /keys/RESTIC_REST_USERNAME)
+                  export RESTIC_REST_PASSWORD=$(cat /keys/RESTIC_REST_PASSWORD)
+                  restic --cacert /keys/ca.crt --password-file /keys/RESTIC_PASSWORD \
+                    -r rest:https://restic.backup.svc:8000/{{ $name }}/ --retry-lock 10m \
+                    backup --host bottega --tag {{ $run }} --exclude-file /stage/exclude \
+                    --exclude='*.log*' --exclude='**/cache/**' --exclude='**/Cache/**' \
+                    /stage{{ if $claims }} /claims{{ end }}
+              resources:
+                requests: {memory: 256Mi, cpu: 100m}
+                limits: {memory: 2Gi, cpu: "2"}
+              volumeMounts:
+                - {name: stage, mountPath: /stage, readOnly: true}
+                - {name: keys, mountPath: /keys, readOnly: true}
+                {{- range $claims }}
+                - {name: {{ . }}, mountPath: /claims/{{ . }}, readOnly: true}
+                {{- end }}
+          volumes:
+            - name: stage
+              emptyDir: {medium: Memory, sizeLimit: 2Gi}
+            - name: keys
+              secret: {secretName: restic-writer}
+            {{- range $secret := $s.secrets }}
+            - name: {{ $secret }}
+              secret:
+                secretName: {{ $secret }}
+                optional: {{ has $secret (list "ghostfolio-oidc" "paperless-gmail-oauth") }}
+            {{- end }}
+            {{- range $claims }}
+            {{- if or (eq . "media-library") (eq . "jellyfin-transcode") (and (eq $name "media") (not (hasSuffix "-config" .))) }}
+            {{- fail "Only config claims are allowed for media backups" }}
+            {{- end }}
+            - name: {{ . }}
+              persistentVolumeClaim: {claimName: {{ . }}, readOnly: true}
+            {{- end }}
+{{- end }}
+{{- end }}

@@ -1,0 +1,124 @@
+{{- if .Values.cloud.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: restic-replicate
+  namespace: backup
+data:
+  replicate.sh: |
+{{ .Files.Get "files/replicate.sh" | indent 4 }}
+{{- range $photos := list false true }}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: backup-internxt{{ if $photos }}-immich{{ end }}
+  namespace: backup
+spec:
+  schedule: {{ ternary $.Values.cloud.photoSchedule $.Values.cloud.schedule $photos | quote }}
+  timeZone: Etc/UTC
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 172800
+      template:
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          securityContext:
+            runAsUser: 1009
+            runAsGroup: 1009
+            fsGroup: 1009
+            fsGroupChangePolicy: OnRootMismatch
+          initContainers:
+            - name: rclone
+              image: {{ $.Values.images.rclone }}
+              command: [cp, /usr/local/bin/rclone, /tools/rclone]
+              volumeMounts:
+                - {name: tools, mountPath: /tools}
+          containers:
+            - name: copy
+              image: {{ $.Values.images.restic }}
+              command: [sh, /scripts/replicate.sh]
+              env:
+                - {name: REMOTE, value: {{ $.Values.cloud.repository | quote }}}
+                - name: SOURCES
+                  value: {{ ternary "immich" (without (keys $.Values.sources | sortAlpha) "immich" | join " ") $photos | quote }}
+              resources:
+                requests: {memory: 256Mi, cpu: 100m}
+                limits: {memory: 2Gi, cpu: "2"}
+              volumeMounts:
+                - {name: tools, mountPath: /tools, readOnly: true}
+                - {name: scripts, mountPath: /scripts, readOnly: true}
+                - {name: local, mountPath: /repos}
+                - {name: keys, mountPath: /keys, readOnly: true}
+                - {name: drive, mountPath: /drive, readOnly: true}
+                - {name: tmp, mountPath: /tmp}
+          volumes:
+            - name: tools
+              emptyDir: {}
+            - name: tmp
+              emptyDir: {medium: Memory, sizeLimit: 1500Mi}
+            - name: local
+              persistentVolumeClaim: {claimName: restic-local}
+            - name: keys
+              secret: {secretName: restic-local}
+            - name: drive
+              secret: {secretName: restic-internxt}
+            - name: scripts
+              configMap: {name: restic-replicate}
+{{- end }}
+---
+{{- end }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: backup-local-check
+  namespace: backup
+spec:
+  schedule: "0 22 * * 6"
+  timeZone: Etc/UTC
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 7200
+      template:
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          securityContext:
+            runAsUser: 1009
+            runAsGroup: 1009
+            fsGroup: 1009
+            fsGroupChangePolicy: OnRootMismatch
+          containers:
+            - name: check
+              image: {{ .Values.images.restic }}
+              command: [/bin/sh, -ec]
+              args:
+                - |
+                  export RESTIC_CACHE_DIR=/tmp/cache
+                  for source in {{ keys .Values.sources | sortAlpha | join " " }}; do
+                    export RESTIC_REPOSITORY=/repos/$source RESTIC_PASSWORD_FILE=/keys/$source
+                    restic --retry-lock 10m check --read-data-subset=5%
+                    restic --retry-lock 10m forget --group-by host,tags --keep-within 7d --keep-daily 14 --prune
+                  done
+              resources:
+                requests: {memory: 256Mi, cpu: 100m}
+                limits: {memory: 2Gi, cpu: "2"}
+              volumeMounts:
+                - {name: local, mountPath: /repos}
+                - {name: keys, mountPath: /keys, readOnly: true}
+          volumes:
+            - name: local
+              persistentVolumeClaim: {claimName: restic-local}
+            - name: keys
+              secret: {secretName: restic-local}
