@@ -1,0 +1,177 @@
+# Grafana Alloy: ships pod logs and Kubernetes events to Loki.
+#
+# Two releases of the same chart (aliases in Chart.yaml):
+#   alloy-logs   DaemonSet, tails kubelet's /var/log/pods on its own node
+#   alloy-events single replica, watches the cluster-wide Events API
+#
+# Loki retention (how long these logs are kept) lives in
+# kubernetes/platform/loki/values.yaml.
+#
+# Note: alloy.configMap.content is passed through Helm `tpl`, so never use
+# `{{` inside the Alloy config below.
+
+alloy-logs:
+  fullnameOverride: alloy-logs
+
+  controller:
+    type: daemonset
+    # Run on the control plane too, so its static pods (apiserver, etcd...) are covered
+    tolerations:
+      - key: node-role.kubernetes.io/control-plane
+        operator: Exists
+        effect: NoSchedule
+    volumes:
+      extra:
+        # Read positions survive pod restarts, so a restart neither re-ships
+        # nor skips lines
+        - name: alloy-state
+          hostPath:
+            path: /var/lib/alloy-logs
+            type: DirectoryOrCreate
+
+  alloy:
+    storagePath: /var/lib/alloy-logs
+    mounts:
+      varlog: true
+      extra:
+        - name: alloy-state
+          mountPath: /var/lib/alloy-logs
+    # /var/log/pods/**/*.log are root:root 0640: the chart's non-root default can't read them
+    securityContext:
+      runAsUser: 0
+      runAsGroup: 0
+    resources:
+      requests:
+        cpu: 50m
+        memory: 128Mi
+      limits:
+        memory: 512Mi
+    configMap:
+      content: |
+        logging {
+          level  = "info"
+          format = "logfmt"
+        }
+
+        // Pods scheduled on this node only (HOSTNAME = spec.nodeName, set by the chart)
+        discovery.kubernetes "pods" {
+          role = "pod"
+          selectors {
+            role  = "pod"
+            field = "spec.nodeName=" + sys.env("HOSTNAME")
+          }
+        }
+
+        discovery.relabel "pod_logs" {
+          targets = discovery.kubernetes.pods.targets
+
+          rule {
+            source_labels = ["__meta_kubernetes_namespace"]
+            target_label  = "namespace"
+          }
+          rule {
+            source_labels = ["__meta_kubernetes_pod_name"]
+            target_label  = "pod"
+          }
+          rule {
+            source_labels = ["__meta_kubernetes_pod_container_name"]
+            target_label  = "container"
+          }
+          rule {
+            source_labels = ["__meta_kubernetes_pod_node_name"]
+            target_label  = "node"
+          }
+          // app: the plain `app` label, overridden by app.kubernetes.io/name when set
+          rule {
+            source_labels = ["__meta_kubernetes_pod_label_app"]
+            target_label  = "app"
+          }
+          rule {
+            source_labels = ["__meta_kubernetes_pod_label_app_kubernetes_io_name"]
+            regex         = "(.+)"
+            target_label  = "app"
+          }
+          rule {
+            source_labels = ["namespace", "container"]
+            separator     = "/"
+            target_label  = "job"
+          }
+          // kubelet layout: /var/log/pods/<ns>_<pod>_<uid>/<container>/<restart>.log
+          rule {
+            source_labels = ["__meta_kubernetes_pod_uid", "__meta_kubernetes_pod_container_name"]
+            separator     = "/"
+            target_label  = "__path__"
+            replacement   = "/var/log/pods/*$1/*.log"
+          }
+        }
+
+        local.file_match "pod_logs" {
+          path_targets = discovery.relabel.pod_logs.output
+        }
+
+        loki.source.file "pod_logs" {
+          targets    = local.file_match.pod_logs.targets
+          forward_to = [loki.process.pod_logs.receiver]
+        }
+
+        loki.process "pod_logs" {
+          // containerd log format: "<ts> <stdout|stderr> <F|P> <line>"
+          stage.cri {}
+          // the file path changes on every container restart; namespace/pod/container already identify it
+          stage.label_drop {
+            values = ["filename"]
+          }
+          forward_to = [loki.write.default.receiver]
+        }
+
+        loki.write "default" {
+          endpoint {
+            url = "http://loki.loki.svc.cluster.local:3100/loki/api/v1/push"
+          }
+        }
+
+  serviceMonitor:
+    enabled: true
+    additionalLabels:
+      release: monitoring
+
+alloy-events:
+  fullnameOverride: alloy-events
+
+  controller:
+    type: deployment
+    replicas: 1
+
+  alloy:
+    resources:
+      requests:
+        cpu: 10m
+        memory: 64Mi
+      limits:
+        memory: 256Mi
+    configMap:
+      content: |
+        logging {
+          level  = "info"
+          format = "logfmt"
+        }
+
+        // Events expire from the API after ~1h; this keeps them in Loki
+        // (OOMKilled, BackOff, FailedScheduling, Unhealthy probes...).
+        // Query: {job="integrations/kubernetes/eventhandler", namespace="media"}
+        loki.source.kubernetes_events "cluster" {
+          job_name   = "integrations/kubernetes/eventhandler"
+          log_format = "logfmt"
+          forward_to = [loki.write.default.receiver]
+        }
+
+        loki.write "default" {
+          endpoint {
+            url = "http://loki.loki.svc.cluster.local:3100/loki/api/v1/push"
+          }
+        }
+
+  serviceMonitor:
+    enabled: true
+    additionalLabels:
+      release: monitoring

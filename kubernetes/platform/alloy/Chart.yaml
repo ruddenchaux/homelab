@@ -1,0 +1,16 @@
+apiVersion: v2
+name: alloy
+description: Grafana Alloy log collection umbrella chart (pod logs + Kubernetes events → Loki)
+version: 0.1.0
+dependencies:
+  # DaemonSet: tails /var/log/pods on every node (control plane included)
+  - name: alloy
+    alias: alloy-logs
+    version: "1.17.0"
+    repository: https://grafana.github.io/helm-charts
+  # Single replica: Kubernetes events are cluster-wide, so one collector only
+  # (a DaemonSet would ship every event once per node)
+  - name: alloy
+    alias: alloy-events
+    version: "1.17.0"
+    repository: https://grafana.github.io/helm-charts

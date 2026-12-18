@@ -10,6 +10,18 @@ loki:
       filesystem:
         chunks_directory: /var/loki/chunks
         rules_directory: /var/loki/rules
+    # Retention: the compactor deletes chunks older than retention_period.
+    # Without this Loki keeps everything forever.
+    compactor:
+      working_directory: /var/loki/compactor
+      retention_enabled: true
+      delete_request_store: filesystem
+    limits_config:
+      retention_period: 720h # 30 days
+      # Alloy back-fills the existing /var/log/pods files on first start;
+      # headroom above the 4/6 MB/s defaults avoids a long 429 retry loop
+      ingestion_rate_mb: 8
+      ingestion_burst_size_mb: 16
     schemaConfig:
       configs:
         - from: "2024-01-01"
