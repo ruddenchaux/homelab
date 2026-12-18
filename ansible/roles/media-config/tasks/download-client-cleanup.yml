@@ -1,0 +1,43 @@
+---
+# Turn on "Remove Completed" for the qBittorrent download client of each *arr
+# app (called once per app from main.yml, loop_var: arr).
+#
+# Without it, torrents that hit the qBittorrent share limits
+# (media_qbt_preferences) are stopped but never removed, and accumulate in the
+# client forever. The *arr app removes a torrent only once it has been imported
+# AND reached a share limit, so this never removes un-imported downloads.
+#
+# Only the qBittorrent client is changed: NZBGet's clean-up behaviour is left
+# as configured. The GET response masks the password as "********"; the *arr
+# apps keep the stored password when that placeholder is sent back on PUT.
+
+- name: "Get {{ arr.name }} download clients"
+  become: false
+  ansible.builtin.uri:
+    url: "{{ arr.url }}/api/{{ arr.api }}/downloadclient"
+    headers:
+      X-Api-Key: "{{ arr.key }}"
+    return_content: true
+  register: arr_download_clients
+  no_log: true
+
+- name: "Enable Remove Completed on {{ arr.name }} qBittorrent client"
+  become: false
+  ansible.builtin.uri:
+    url: "{{ arr.url }}/api/{{ arr.api }}/downloadclient/{{ item.id }}"
+    method: PUT
+    headers:
+      X-Api-Key: "{{ arr.key }}"
+      Content-Type: application/json
+    body_format: json
+    body: "{{ item | combine({'removeCompletedDownloads': true}) }}"
+    status_code: 202
+  loop: >-
+    {{ arr_download_clients.json
+       | selectattr('implementation', 'equalto', 'QBittorrent')
+       | rejectattr('removeCompletedDownloads')
+       | list }}
+  loop_control:
+    label: "{{ arr.name }}/{{ item.name }}"
+  no_log: true
+  changed_when: true

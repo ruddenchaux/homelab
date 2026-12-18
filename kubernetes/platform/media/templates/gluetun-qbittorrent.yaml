@@ -75,12 +75,17 @@ spec:
             - name: health
               containerPort: 9999
               protocol: TCP
+          # Liveness only checks that gluetun's process answers, not that the
+          # tunnel is up. Gluetun already restarts the tunnel on its own health
+          # failure (HEALTH_RESTART_VPN); killing the container on a WAN outage
+          # just adds churn (27 kills during the 2026-12-04 outage) and fixes
+          # nothing. Readiness still reflects tunnel health.
           livenessProbe:
-            httpGet:
-              path: /
+            tcpSocket:
               port: health
             initialDelaySeconds: 30
             periodSeconds: 30
+            timeoutSeconds: 5
           readinessProbe:
             httpGet:
               path: /

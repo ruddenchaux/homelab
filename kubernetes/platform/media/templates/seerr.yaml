@@ -34,18 +34,24 @@ spec:
             - name: http
               containerPort: {{ .Values.seerr.port }}
               protocol: TCP
+          # Probe /status/appdata, not /status: /status awaits a GitHub
+          # releases lookup (update check), so a WAN/DNS blip made the probe
+          # time out and the kubelet kill a healthy Seerr. /status/appdata is
+          # unauthenticated and purely local (checks the config volume).
           livenessProbe:
             httpGet:
-              path: /api/v1/status
+              path: /api/v1/status/appdata
               port: http
             initialDelaySeconds: 30
             periodSeconds: 30
+            timeoutSeconds: 5
           readinessProbe:
             httpGet:
-              path: /api/v1/status
+              path: /api/v1/status/appdata
               port: http
             initialDelaySeconds: 15
             periodSeconds: 10
+            timeoutSeconds: 5
           volumeMounts:
             - name: config
               mountPath: /app/config

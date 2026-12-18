@@ -319,6 +319,17 @@
 - name: Configure NZBGet
   ansible.builtin.include_tasks: nzbget.yml
 
+- name: Enable completed-download clean-up for qBittorrent clients
+  ansible.builtin.include_tasks: download-client-cleanup.yml
+  loop:
+    - { name: Radarr, url: "{{ media_radarr_url }}", api: v3, key: "{{ media_radarr_api_key }}" }
+    - { name: Sonarr, url: "{{ media_sonarr_url }}", api: v3, key: "{{ media_sonarr_api_key }}" }
+    - { name: Lidarr, url: "{{ media_lidarr_url }}", api: v1, key: "{{ media_lidarr_api_key }}" }
+    - { name: Readarr, url: "{{ media_readarr_url }}", api: v1, key: "{{ media_readarr_api_key }}" }
+  loop_control:
+    loop_var: arr
+    label: "{{ arr.name }}"
+
 - name: Configure media management settings
   ansible.builtin.include_tasks: media-management.yml
 
