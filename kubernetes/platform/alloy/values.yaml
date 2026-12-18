@@ -1,8 +1,13 @@
-# Grafana Alloy: ships pod logs and Kubernetes events to Loki.
+# Grafana Alloy: ships pod logs, node journals and Kubernetes events to Loki.
 #
 # Two releases of the same chart (aliases in Chart.yaml):
-#   alloy-logs   DaemonSet, tails kubelet's /var/log/pods on its own node
+#   alloy-logs   DaemonSet, tails kubelet's /var/log/pods and the host systemd
+#                journal on its own node
 #   alloy-events single replica, watches the cluster-wide Events API
+#
+# The Proxmox host ships its journal with the same labels from a systemd
+# Alloy (ansible/playbooks/proxmox-alloy.yml). LogQL alerts on these logs:
+# kubernetes/platform/loki/templates/rules-host-access.yaml.
 #
 # Loki retention (how long these logs are kept) lives in
 # kubernetes/platform/loki/values.yaml.
@@ -32,6 +37,8 @@ alloy-logs:
   alloy:
     storagePath: /var/lib/alloy-logs
     mounts:
+      # Host /var/log, read-only: pod logs (/var/log/pods) and the persistent
+      # systemd journal (/var/log/journal) both live under it
       varlog: true
       extra:
         - name: alloy-state
@@ -140,6 +147,83 @@ alloy-logs:
           stage.label_drop {
             values = ["filename"]
           }
+          forward_to = [loki.write.default.receiver]
+        }
+
+        // Host systemd journal: sshd, sudo, systemd-logind, kernel, kubelet,
+        // containerd... Journald is persistent on these Debian VMs
+        // (/var/log/journal). An explicit path also sidesteps machine-id
+        // matching: the VMs were cloned from one template and share a
+        // machine-id, and the container's /etc/machine-id is not the host's.
+        // Volume: ~0.5-2 MB/day per node (journalctl, 2026-12-18).
+        // Query: {job="node-journal", host="k8s-worker-01", identifier="sudo"}
+        loki.source.journal "node" {
+          path          = "/var/log/journal"
+          relabel_rules = loki.relabel.journal.rules
+          labels        = {
+            job  = "node-journal",
+            host = sys.env("HOSTNAME"),
+          }
+          forward_to = [loki.process.journal.receiver]
+        }
+
+        // Same rules as the Proxmox host's Alloy (ansible/roles/proxmox-alloy):
+        // keep the two in step so one query covers every host.
+        loki.relabel "journal" {
+          forward_to = []
+
+          rule {
+            source_labels = ["__journal__systemd_unit"]
+            target_label  = "unit"
+          }
+          // One unit per login session / user manager: collapse them, or every
+          // SSH login would open a new stream
+          rule {
+            source_labels = ["unit"]
+            regex         = "session-[0-9]+\\.scope"
+            replacement   = "session.scope"
+            target_label  = "unit"
+          }
+          rule {
+            source_labels = ["unit"]
+            regex         = "user@[0-9]+\\.service"
+            replacement   = "user@.service"
+            target_label  = "unit"
+          }
+          // Kernel ring buffer lines carry no unit
+          rule {
+            source_labels = ["__journal__transport", "unit"]
+            separator     = ";"
+            regex         = "kernel;"
+            replacement   = "kernel"
+            target_label  = "unit"
+          }
+          // The program name (sshd-session, sudo, kubelet...): what the alert
+          // rules select on, since sudo/sshd lines land in session scopes too
+          rule {
+            source_labels = ["__journal_syslog_identifier"]
+            target_label  = "identifier"
+          }
+          rule {
+            source_labels = ["__journal_priority_keyword"]
+            target_label  = "level"
+          }
+        }
+
+        loki.process "journal" {
+          // Debug priority: ~40 lines/day/node, none useful
+          stage.drop {
+            source = "level"
+            value  = "debug"
+          }
+          // Per-user systemd manager lifecycle ("Reached target...", ~15 lines
+          // per SSH login, so most of the volume on Ansible runs). The login
+          // itself is already logged by sshd-session and systemd-logind.
+          stage.drop {
+            source = "unit"
+            value  = "user@.service"
+          }
+          // Everything else is kept: ~0.5-2 MB/day per node in total
           forward_to = [loki.write.default.receiver]
         }
 
