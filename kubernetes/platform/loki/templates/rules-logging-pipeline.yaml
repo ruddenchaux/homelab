@@ -22,10 +22,14 @@ data:
         rules:
           # Logged every poll_interval (1m) while the file is broken:
           #   msg="unable to list rules" err="... namespace <file>: error parsing ..."
+          # `query=""`: the ruler logs every query it runs (query="..." field),
+          # and this query's own text contains the search string, so without
+          # it the rule matches its own evaluation logs and fires forever.
           - alert: LokiRuleFileInvalid
             expr: |
               sum by (file) (
                 count_over_time({namespace="loki", container="loki"} |= "unable to list rules"
+                  | logfmt | query=""
                   | regexp `namespace (?P<file>[^:\s]+): ` [10m])
               ) > 0
             for: 5m

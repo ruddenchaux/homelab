@@ -96,22 +96,32 @@ crowdsec:
         operator: Exists
         effect: NoSchedule
     # program must match each hub parser's filter on evt.Parsed.program.
+    # poll_without_inotify: /var/log/containers/*.log are symlinks; with inotify
+    # alone CrowdSec never notices kubelet's log rotation and silently stops
+    # reading at the first rotation (it logged "is a symlink, but inotify
+    # polling is enabled" and read nothing for hours: found 2026-12-18 by
+    # CrowdSecNotParsingTraefik). Polling follows the rotated file.
     acquisition:
       - namespace: traefik
         podName: traefik-*
         program: traefik
+        poll_without_inotify: true
       - namespace: media
         podName: jellyfin-*
         program: jellyfin
+        poll_without_inotify: true
       - namespace: home-assistant
         podName: home-assistant-*
         program: home-assistant
+        poll_without_inotify: true
       - namespace: immich
         podName: immich-server-*
         program: immich
+        poll_without_inotify: true
       - namespace: authentik
         podName: authentik-server-*
         program: authentik
+        poll_without_inotify: true
     env:
       - name: COLLECTIONS
         value: >-

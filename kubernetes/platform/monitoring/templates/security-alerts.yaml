@@ -64,7 +64,7 @@ spec:
         # e.g. the "machine already exist" loop after a node reboot.
         - alert: CrowdSecAgentsNotReporting
           expr: |
-            (count(rate(cs_lapi_machine_requests_total{route="/v1/heartbeat", machine=~"crowdsec-agent-.*"}[10m]) > 0) or on() vector(0))
+            (count(rate(cs_lapi_machine_requests_total{route="/v1/heartbeat", exported_machine=~"crowdsec-agent-.*"}[10m]) > 0) or on() vector(0))
               < on() sum(kube_daemonset_status_desired_number_scheduled{namespace="crowdsec", daemonset="crowdsec-agent"})
           for: 15m
           labels:
