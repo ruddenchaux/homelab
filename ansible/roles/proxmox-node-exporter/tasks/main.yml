@@ -3,9 +3,12 @@
 # collector (node_exporter's zfs collector reports no pool size). Feeds the
 # ZpoolCapacity* alerts in kubernetes/platform/monitoring/templates/proxmox-alerts.yaml.
 
-- name: Install prometheus-node-exporter
+- name: Install prometheus-node-exporter and local hardware readers
   ansible.builtin.apt:
-    name: prometheus-node-exporter
+    name:
+      - prometheus-node-exporter
+      - smartmontools
+      - freeipmi-tools
     state: present
     # Recommends pull in IPMI/SNMP tooling and upgrade util-linux on the
     # hypervisor; host upgrades are done deliberately, not as a side effect.
@@ -40,6 +43,25 @@
     mode: "0644"
   notify: Reload systemd
 
+# Keep the three reads independent of each other and of the existing
+# capacity timer. A stuck BMC must not stall disk or pool alerts.
+- name: Deploy hardware metrics collector
+  ansible.builtin.copy:
+    src: hardware-metrics.py
+    dest: /usr/local/bin/hardware-metrics.py
+    mode: "0755"
+
+- name: Deploy hardware metrics systemd units
+  ansible.builtin.template:
+    src: "hardware-metrics@.{{ item }}.j2"
+    dest: "/etc/systemd/system/hardware-metrics@.{{ item }}"
+    mode: "0644"
+  loop:
+    - service
+    - timer
+  register: hardware_units
+  notify: Reload systemd
+
 - name: Flush handlers
   ansible.builtin.meta: flush_handlers
 
@@ -54,3 +76,15 @@
     name: zpool-metrics.timer
     enabled: true
     state: started
+
+- name: Enable and start hardware metrics timers
+  ansible.builtin.systemd:
+    name: "hardware-metrics@{{ item }}.timer"
+    enabled: true
+    state: started
+  loop:
+    - smart
+    - zfs
+    - ipmi
+  # On first check-mode run the template unit does not exist on disk.
+  when: not (ansible_check_mode and hardware_units.changed)

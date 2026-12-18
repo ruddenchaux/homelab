@@ -1,0 +1,7 @@
+[Unit]
+Description=Collect %i hardware metrics for node_exporter
+
+[Service]
+Type=oneshot
+TimeoutStartSec=3min
+ExecStart=/usr/local/bin/hardware-metrics.py %i --directory {{ proxmox_node_exporter_textfile_dir }}
