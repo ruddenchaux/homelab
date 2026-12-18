@@ -69,24 +69,35 @@ kube-prometheus-stack:
                 instance: pve01
   alertmanager:
     alertmanagerSpec:
-      # Created by ansible/playbooks/alertmanager-secrets.yml from the Bottega
-      # SOPS file; mounted at /etc/alertmanager/secrets/<name>/.
+      # Run ansible/playbooks/alertmanager-secrets.yml BEFORE sync. A missing
+      # Secret blocks pod startup and takes Telegram down with it.
       secrets:
         - alertmanager-telegram
+        - alertmanager-deadman
     # Merged over the chart default config; route.routes and receivers are
     # lists, so they replace the defaults and are restated in full.
     config:
       route:
         receiver: telegram
         routes:
-          - receiver: "null"
+          # An external check detects loss of the whole site. Give a 2m
+          # heartbeat 5m grace for jitter and short restarts.
+          - receiver: deadman
             matchers:
               - alertname = "Watchdog"
+            group_wait: 10s
+            group_interval: 30s
+            repeat_interval: 2m
           - receiver: "null"
             matchers:
               - alertname = "InfoInhibitor"
       receivers:
         - name: "null"
+        - name: deadman
+          webhook_configs:
+            - url_file: /etc/alertmanager/secrets/alertmanager-deadman/url
+              # A resolution would send one last false success.
+              send_resolved: false
         - name: telegram
           telegram_configs:
             - bot_token_file: /etc/alertmanager/secrets/alertmanager-telegram/bot_token

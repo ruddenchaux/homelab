@@ -1,3 +1,4 @@
 ---
 alertmanager_namespace: "monitoring"
 alertmanager_telegram_secret_name: "alertmanager-telegram"
+alertmanager_deadman_secret_name: "alertmanager-deadman"

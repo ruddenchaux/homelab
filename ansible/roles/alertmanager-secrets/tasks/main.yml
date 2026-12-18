@@ -1,7 +1,17 @@
 ---
-# Telegram bot token for Alertmanager. Mounted by the Alertmanager pod
-# (alertmanagerSpec.secrets), so it must exist before the monitoring chart
-# syncs. Re-applied every run so a rotated token in SOPS reaches the cluster.
+# Both files are required by alertmanagerSpec.secrets. Check both inputs
+# before rotating either credential.
+
+- name: Require Telegram token and external heartbeat URL
+  ansible.builtin.assert:
+    that:
+      - _sops.bottega_alertmanager_telegram_bot_token | default('') | length > 0
+      - _sops.bottega_alertmanager_deadman_url | default('') is match('^https://[^/\s]+/\S+$')
+    quiet: true
+    fail_msg: See the Bottega SOPS keys in playbooks/alertmanager-secrets.yml.
+  vars:
+    _sops: "{{ ansible_facts['alertmanager_bottega_secrets'] | default({}) }}"
+  no_log: true
 
 - name: Create monitoring namespace
   become: false
@@ -12,34 +22,31 @@
   changed_when: "'created' in alertmanager_ns.stdout"
   failed_when: alertmanager_ns.rc != 0 and 'already exists' not in alertmanager_ns.stderr
 
-- name: Require provisioned Telegram bot token
-  ansible.builtin.assert:
-    that:
-      - _alertmanager_sops.bottega_alertmanager_telegram_bot_token is defined
-      - _alertmanager_sops.bottega_alertmanager_telegram_bot_token | length > 0
-    quiet: true
-    fail_msg: >-
-      Add bottega_alertmanager_telegram_bot_token to
-      ansible/secrets/bottega.sops.yml;
-      see the header of ansible/playbooks/alertmanager-secrets.yml.
-  vars:
-    _alertmanager_sops: "{{ ansible_facts['alertmanager_bottega_secrets'] | default({}) }}"
-  no_log: true
-
-- name: Apply alertmanager-telegram secret
+# Pass the manifest on stdin to keep both secrets out of process arguments.
+- name: Apply Alertmanager secrets
   become: false
-  ansible.builtin.shell: >-
-    set -o pipefail &&
-    kubectl create secret generic {{ alertmanager_telegram_secret_name }}
-    -n {{ alertmanager_namespace }}
-    --from-literal=bot_token={{ _sops.bottega_alertmanager_telegram_bot_token | quote }}
-    --dry-run=client -o yaml | kubectl apply -f -
-  args:
-    executable: /bin/bash
+  ansible.builtin.command:
+    cmd: kubectl apply -f -
+    stdin: "{{ _manifest | to_json }}"
+  loop:
+    - name: "{{ alertmanager_telegram_secret_name }}"
+      data:
+        bot_token: "{{ _sops.bottega_alertmanager_telegram_bot_token | b64encode }}"
+    - name: "{{ alertmanager_deadman_secret_name }}"
+      data:
+        url: "{{ _sops.bottega_alertmanager_deadman_url | b64encode }}"
   vars:
     _sops: "{{ ansible_facts['alertmanager_bottega_secrets'] }}"
+    _manifest:
+      apiVersion: v1
+      kind: Secret
+      type: Opaque
+      metadata:
+        name: "{{ item.name }}"
+        namespace: "{{ alertmanager_namespace }}"
+      data: "{{ item.data }}"
   environment:
     KUBECONFIG: /home/debian/.kube/config
-  register: alertmanager_telegram_secret
-  changed_when: "'unchanged' not in alertmanager_telegram_secret.stdout"
+  register: alertmanager_secret
+  changed_when: "'unchanged' not in alertmanager_secret.stdout"
   no_log: true
