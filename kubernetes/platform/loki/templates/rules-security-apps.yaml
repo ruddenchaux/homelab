@@ -1,0 +1,219 @@
+# LogQL alerts on logins and security changes, evaluated by the Loki ruler
+# (wiring and conventions: the ruler comment in ../values.yaml).
+#
+# Authentik is the SSO for everything, and Jellyfin, Home Assistant, Immich
+# and Seerr are reachable from the internet (router dstnat 443 -> Traefik)
+# with their own logins. CrowdSec bans scanners on its own; these rules only
+# report what CrowdSec doesn't tell anyone about: repeated failed logins
+# against a real login form, and changes to who can log in.
+#
+# Traefik runs with externalTrafficPolicy Local, so apps behind it see the
+# real client IP (memory: traefik-source-ip). Seerr is the exception: its
+# "trust proxy" setting is off, so every failure is logged with the Traefik
+# pod IP and its rule can't group by source.
+#
+# Thresholds: a person mistyping a password fails 1-3 times (Authentik's
+# history since 2026-02: never more than 2 in a row). 5 failures from one IP
+# within 15 minutes is guessing, not typos. Each alert fires on the first
+# evaluation over threshold and resolves once the window has passed (no
+# `for:`: these are events, there is nothing to wait out).
+#
+# Every rule needs pod logs from Alloy; LoggingPipeline* alerts in
+# monitoring/templates/security-alerts.yaml fire if those stop arriving.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: loki-rules-security-apps
+  namespace: loki
+  labels:
+    loki_rule: "1"
+data:
+  security-apps.yaml: |
+    groups:
+      - name: authentik
+        rules:
+          # Authentik logs every audit Event as a JSON line
+          # {"event": "Created Event", "action": ..., "client_ip": ...,
+          #  "user": {...}, "context": {...}}; login_failed carries the
+          # attempted name in context.username.
+          - alert: AuthentikLoginFailuresFromIP
+            expr: |
+              sum by (client_ip) (
+                count_over_time({namespace="authentik"} |= "Created Event" |= "login_failed"
+                  | json action="action", client_ip="client_ip"
+                  | action="login_failed" [15m])
+              ) >= 5
+            labels:
+              severity: warning
+              namespace: authentik
+            annotations:
+              summary: "Authentik: {{`{{ $value }}`}} failed logins from {{`{{ $labels.client_ip }}`}} in 15 minutes"
+              description: >-
+                Password guessing against auth.ruddenchaux.xyz. Check the
+                attempted usernames in Authentik Admin > Events (action
+                login_failed); if the IP is public and not yours, ban it with
+                `cscli decisions add --ip <ip>` in the crowdsec-lapi pod.
+
+          # Same, but spread over many IPs against one account. 10 per hour
+          # is past anyone's "forgot which password" streak.
+          - alert: AuthentikLoginFailuresForUser
+            expr: |
+              sum by (username) (
+                count_over_time({namespace="authentik"} |= "Created Event" |= "login_failed"
+                  | json action="action", username="context.username"
+                  | action="login_failed" [1h])
+              ) >= 10
+            labels:
+              severity: warning
+              namespace: authentik
+            annotations:
+              summary: "Authentik: {{`{{ $value }}`}} failed logins for user {{`{{ $labels.username }}`}} in 1 hour"
+              description: >-
+                Someone is guessing this account's password, possibly from many
+                IPs. Check the source IPs in Authentik Admin > Events and make
+                sure the account has MFA.
+
+          # Changes to users, groups (membership included: Authentik logs it
+          # as model_updated on the user or group), tokens, providers,
+          # applications, flows, stages and policies; passwords set; tokens
+          # revealed; impersonation. Real volume since 2026-02: ~60 events in
+          # 10 months, almost all from the setup work.
+          #
+          # Excluded, because they are our own automation:
+          #   - client_ip 127.0.0.1: API calls through `kubectl port-forward`,
+          #     which is how ansible/roles/authentik-config (and any manual
+          #     curl) talks to Authentik. Re-running that role would
+          #     otherwise alert on every provider/outpost it touches.
+          #   - user authentik-shell: `ak shell` run via kubectl exec
+          #     (ansible/roles/authentik-secrets bootstrap token).
+          #   - app guardian: permission rows Authentik rewrites on its own
+          #     whenever an outpost is saved.
+          # Anyone who can port-forward or exec already has the cluster.
+          - alert: AuthentikSecurityChange
+            expr: |
+              sum by (action, model_type, model_name, user, client_ip) (
+                count_over_time({namespace="authentik"} |= "Created Event"
+                  | json action="action", user="user.username", client_ip="client_ip", model_app="context.model.app", model_type="context.model.model_name", model_name="context.model.name"
+                  | action=~"model_created|model_updated|model_deleted|password_set|user_write|secret_view|secret_rotate|impersonation_started|suspicious_request"
+                  | client_ip != "127.0.0.1"
+                  | user != "authentik-shell"
+                  | model_app != "guardian" [10m])
+              ) > 0
+            labels:
+              severity: warning
+              namespace: authentik
+            annotations:
+              summary: "Authentik {{`{{ $labels.action }}`}}: {{`{{ $labels.model_type }}`}} {{`{{ $labels.model_name }}`}} (user {{`{{ $labels.user }}`}})"
+              description: >-
+                A security-relevant change in Authentik from
+                {{`{{ $labels.client_ip }}`}}. "user" is who made the change,
+                except for password_set/user_write, where it is the account
+                changed. If it wasn't you, open Admin > Events, filter on this
+                action, and check that account's sessions and tokens.
+
+      - name: public-apps
+        rules:
+          # "Authentication request for "<user>" has been denied (IP: <ip>)."
+          # Jellyfin trusts X-Forwarded-For from 10.0.0.0/16 (KnownProxies),
+          # so <ip> is the real client.
+          - alert: JellyfinLoginFailures
+            expr: |
+              sum by (client_ip) (
+                count_over_time({namespace="media", container="jellyfin"} |= "has been denied"
+                  | regexp `\(IP: "?(?P<client_ip>[^")]+)"?\)` [15m])
+              ) >= 5
+            labels:
+              severity: warning
+              namespace: media
+            annotations:
+              summary: "Jellyfin: {{`{{ $value }}`}} failed logins from {{`{{ $labels.client_ip }}`}} in 15 minutes"
+              description: >-
+                Password guessing against jellyfin.ruddenchaux.xyz (public).
+                Check `kubectl -n media logs deploy/jellyfin | grep denied` for
+                the usernames tried; ban the IP with cscli if it isn't a
+                family device with a stale password.
+
+          # "Login attempt or request with invalid authentication from <ip>
+          # (<ip>). Requested URL: ..." covers both the login form and API
+          # calls with a bad token. Scanners hit it once or twice (3 lines
+          # in Nov-Dec 2026), so 5 in 15 minutes is a real attempt.
+          - alert: HomeAssistantLoginFailures
+            expr: |
+              sum by (client_ip) (
+                count_over_time({namespace="home-assistant", container="home-assistant"} |= "invalid authentication from"
+                  | regexp `invalid authentication from (?P<client_ip>[0-9a-fA-F.:]+)` [15m])
+              ) >= 5
+            labels:
+              severity: warning
+              namespace: home-assistant
+            annotations:
+              summary: "Home Assistant: {{`{{ $value }}`}} failed authentications from {{`{{ $labels.client_ip }}`}} in 15 minutes"
+              description: >-
+                Password or token guessing against ha.ruddenchaux.xyz (public).
+                The log line names the requested URL; a family phone with an
+                expired token also shows up here (login again in the app).
+
+          # "Failed login attempt for user <email> from ip address <ip>"
+          # (password login; the Authentik OIDC button does not log here).
+          - alert: ImmichLoginFailures
+            expr: |
+              sum by (client_ip) (
+                count_over_time({namespace="immich", container="immich-server"} |= "Failed login attempt"
+                  | regexp `from ip address (?P<client_ip>[0-9a-fA-F.:]+)` [15m])
+              ) >= 5
+            labels:
+              severity: warning
+              namespace: immich
+            annotations:
+              summary: "Immich: {{`{{ $value }}`}} failed logins from {{`{{ $labels.client_ip }}`}} in 15 minutes"
+              description: >-
+                Password guessing against immich.ruddenchaux.xyz (public).
+                `kubectl -n immich logs deploy/immich-server | grep "Failed login"`
+                shows the emails tried.
+
+          # "Failed login attempt from user with incorrect Jellyfin
+          # credentials", "Failed sign-in attempt using invalid Seerr
+          # password", and the related permission failures. The logged
+          # "ip" is always a Traefik pod (Seerr trustProxy is false), so this
+          # one counts all failures together.
+          - alert: SeerrLoginFailures
+            expr: |
+              sum(
+                count_over_time({namespace="media", container="seerr"} |~ "Failed (login|sign-in) attempt" [15m])
+              ) >= 5
+            labels:
+              severity: warning
+              namespace: media
+            annotations:
+              summary: "Seerr: {{`{{ $value }}`}} failed logins in 15 minutes"
+              description: >-
+                Password guessing against the public Seerr login (it checks
+                Jellyfin credentials). Seerr logs only the proxy IP: find the
+                client in Traefik's access log, e.g. {namespace="traefik"}
+                |= "seerr" |= "/api/v1/auth" in Grafana Explore.
+
+      - name: traefik
+        rules:
+          # App-agnostic backstop: many 401s for one public client across any
+          # host, including apps that have no rule above. CrowdSec bans
+          # return 403 and are not counted. Private clients are left out: a
+          # LAN app with an expired token retries forever and isn't an
+          # attack. 50 in 10 minutes (5/min sustained) is far above what a
+          # person produces and well below any brute-force tool.
+          - alert: TraefikUnauthorizedBurst
+            expr: |
+              sum by (client_ip, host) (
+                count_over_time({namespace="traefik"} |= `"DownstreamStatus":401`
+                  | json client_ip="ClientHost", host="RequestHost"
+                  | client_ip !~ `10\..*|192\.168\..*|172\.(1[6-9]|2[0-9]|3[01])\..*` [10m])
+              ) > 50
+            labels:
+              severity: warning
+              namespace: traefik
+            annotations:
+              summary: "{{`{{ $value }}`}} HTTP 401s for {{`{{ $labels.client_ip }}`}} on {{`{{ $labels.host }}`}} in 10 minutes"
+              description: >-
+                A public client keeps failing authentication. Look at its
+                requests in Grafana Explore: {namespace="traefik"} |= "<ip>".
+                Ban it with `cscli decisions add --ip <ip>` in the
+                crowdsec-lapi pod if it isn't a known device.
