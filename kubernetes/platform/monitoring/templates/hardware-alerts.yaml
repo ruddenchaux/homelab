@@ -1,0 +1,272 @@
+# pve01 is scraped as proxmox, outside the stack's node-exporter rules.
+# The role polls SMART, zpool status and local IPMI independently every 5m.
+# Allow two missed polls before declaring a collector stale. Gate missing
+# data on up so a host outage only pages through ProxmoxMetricsMissing.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: hardware-alerts
+  namespace: monitoring
+  labels:
+    release: monitoring
+spec:
+  groups:
+    - name: proxmox.hardware
+      rules:
+        # Confirm with another poll before paging on a failing drive.
+        - alert: SasSmartFailed
+          expr: sas_smart_healthy{job="proxmox",instance="pve01"} == 0
+          for: 6m
+          labels:
+            severity: critical
+          annotations:
+            summary: 'SMART failed on pve01 {{`{{ $labels.device }}`}} ({{`{{ $labels.serial }}`}})'
+            description: >-
+              Check smartctl -a {{`{{ $labels.device }}`}} and zpool status -v on pve01.
+              Confirm the serial and mirror redundancy before replacement.
+
+        # Lifetime totals can predate installation. Combine operations into
+        # one alert per disk and keep a new increment visible for an hour.
+        - alert: SasDiskErrorsIncreasing
+          expr: >-
+            increase(sas_grown_defects_total{job="proxmox",instance="pve01"}[1h]) > 0
+            or sum without (operation) (increase(sas_uncorrected_errors_total{job="proxmox",instance="pve01"}[1h])) > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: 'New defects or uncorrected errors on pve01 {{`{{ $labels.serial }}`}}'
+            description: >-
+              Inspect the error counter log and grown defect list in smartctl -a
+              {{`{{ $labels.device }}`}} and correlate with zpool status -v.
+
+        # The lowest reported trip point is 60 C. Leave 10 C for intervention
+        # but tolerate brief peaks during scrubs.
+        - alert: SasDiskTemperatureHigh
+          expr: sas_temperature_celsius{job="proxmox",instance="pve01"} >= 50
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: 'pve01 {{`{{ $labels.serial }}`}} is at {{`{{ $value }}`}} °C'
+            description: >-
+              Check inlet temperature and fan speeds with ipmi-sensors, then inspect
+              the drive bay airflow for {{`{{ $labels.device }}`}}.
+
+        # Reserve the last 10% of rated life for sourcing a replacement.
+        - alert: SasSsdWearHigh
+          expr: sas_endurance_used_percent{job="proxmox",instance="pve01"} >= 90
+          for: 1h
+          labels:
+            severity: warning
+          annotations:
+            summary: 'pve01 SSD {{`{{ $labels.serial }}`}} has used {{`{{ $value }}`}}% of rated endurance'
+            description: >-
+              Verify the endurance indicator with smartctl -a {{`{{ $labels.device }}`}}
+              and schedule a mirror-safe replacement.
+
+        # A partial read or vanished disk must be visible even when the timer
+        # still runs. Both SAS SSDs and both HDDs currently report full logs.
+        - alert: SasSmartMetricsMissing
+          expr: >-
+            up{job="proxmox",instance="pve01"} == 1
+            unless on (job, instance) (
+              count by (job, instance) (time() - sas_smart_last_success_timestamp_seconds{job="proxmox"} < 900) >= 4
+              and count by (job, instance) (sas_endurance_used_percent{job="proxmox"}) >= 2
+            )
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Incomplete or stale SMART data on pve01"
+            description: >-
+              Check journalctl -u hardware-metrics@smart.service and lsblk on pve01.
+              Expect four fresh SAS reports including two endurance readings.
+
+        # ZFS can keep a mirror ONLINE despite an I/O fault. Root and mirror
+        # totals can reflect the same event, so page just once per pool.
+        - alert: ZpoolVdevErrors
+          expr: max by (instance, pool) (zpool_vdev_errors_total{job="proxmox",instance="pve01"}) > 0
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: 'ZFS vdev errors in {{`{{ $labels.pool }}`}} on pve01'
+            description: >-
+              Run zpool status -pv {{`{{ $labels.pool }}`}} and inspect the affected
+              disk and SAS path before clearing any counters.
+
+        # One uncorrectable scrub error is enough to put data at risk.
+        - alert: ZpoolScrubErrors
+          expr: zpool_last_scrub_errors{job="proxmox",instance="pve01"} > 0
+          for: 6m
+          labels:
+            severity: critical
+          annotations:
+            summary: 'Last scrub of {{`{{ $labels.pool }}`}} on pve01 found {{`{{ $value }}`}} errors'
+            description: >-
+              Run zpool status -v {{`{{ $labels.pool }}`}} immediately to identify
+              affected files or volumes and check mirror health.
+
+        # Second Sundays are up to 35 days apart. Allow five extra days
+        # plus a long scrub. Zero means no completion has been observed.
+        - alert: ZpoolScrubOverdue
+          expr: time() - zpool_last_scrub_timestamp_seconds{job="proxmox",instance="pve01"} > 40 * 86400
+          for: 12h
+          labels:
+            severity: warning
+          annotations:
+            summary: 'No recent completed scrub of {{`{{ $labels.pool }}`}} on pve01'
+            description: >-
+              Check zpool status {{`{{ $labels.pool }}`}}, cron and /etc/cron.d/zfsutils-linux.
+              Verify the pool is ONLINE and periodic scrubs are enabled.
+
+        - alert: ZpoolStatusMetricsMissing
+          expr: >-
+            up{job="proxmox",instance="pve01"} == 1
+            unless on (job, instance) (
+              count by (job, instance) (time() - zpool_status_last_success_timestamp_seconds{job="proxmox",pool=~"rpool|datapool"} < 900) == 2
+              and count by (job, instance) (zpool_vdev_errors_total{job="proxmox",operation="checksum"}) >= 8
+            )
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Missing or stale ZFS status on pve01"
+            description: >-
+              Check journalctl -u hardware-metrics@zfs.service and zpool status -jp.
+              Expect a root, mirror and two disks in each pool.
+
+        # FreeIPMI decodes discrete redundancy events even when the PSU
+        # reading itself is N/A. Wait for a second poll after a power switch.
+        - alert: BmcPowerSupplyFault
+          expr: bmc_sensor_state{job="proxmox",instance="pve01",type=~"Power Supply|Power Unit"} == 2
+          for: 6m
+          labels:
+            severity: critical
+          annotations:
+            summary: 'pve01 power supply or redundancy fault on {{`{{ $labels.sensor }}`}}'
+            description: >-
+              Check ipmi-sensors --output-sensor-state and both PSU LEDs,
+              mains feeds and cables before disturbing either supply.
+
+        - alert: BmcFanFault
+          expr: bmc_sensor_state{job="proxmox",instance="pve01",type=~"Fan|Cooling Device"} == 2
+          for: 6m
+          labels:
+            severity: critical
+          annotations:
+            summary: 'pve01 cooling fault on {{`{{ $labels.sensor }}`}}'
+            description: >-
+              Check fan RPM and redundancy with ipmi-sensors and inspect the
+              fan module and air path before temperatures climb.
+
+        # Use the BMC's critical thresholds. Lower warnings go to the
+        # generic rule after three polls, including degraded redundancy.
+        - alert: BmcTemperatureCritical
+          expr: bmc_sensor_state{job="proxmox",instance="pve01",type="Temperature"} == 2
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: 'Critical pve01 temperature on {{`{{ $labels.sensor }}`}}'
+            description: >-
+              Check inlet, exhaust and CPU sensors with ipmi-sensors immediately.
+              Verify all fans are running and reduce load.
+
+        - alert: BmcSensorAbnormal
+          expr: >-
+            bmc_sensor_state{job="proxmox",instance="pve01"} == 1
+            or bmc_sensor_state{job="proxmox",instance="pve01",type!~"Power Supply|Power Unit|Fan|Cooling Device|Temperature"} == 2
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: 'Abnormal {{`{{ $labels.type }}`}} sensor on pve01 ({{`{{ $labels.sensor }}`}})'
+            description: >-
+              Check ipmi-sensors --output-sensor-state -r {{`{{ $labels.id }}`}}
+              and correlate the event with the iDRAC hardware log.
+
+        # Empty SDR output can still exit successfully. Require usable
+        # readings for each critical class, including both power supplies.
+        - alert: BmcMetricsMissing
+          expr: >-
+            up{job="proxmox",instance="pve01"} == 1
+            unless on (job, instance) (
+              time() - bmc_last_success_timestamp_seconds{job="proxmox"} < 900
+              and on (job, instance) (count by (job, instance) (bmc_sensor_state{job="proxmox",type="Power Supply",sensor!~"(?i).*redundan.*"}) >= 2)
+              and on (job, instance) bmc_sensor_state{job="proxmox",type=~"Power Supply|Power Unit",sensor=~"(?i).*redundan.*"}
+              and on (job, instance) bmc_sensor_state{job="proxmox",type="Fan"}
+              and on (job, instance) bmc_sensor_state{job="proxmox",type="Temperature"}
+            )
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Missing or stale BMC sensors on pve01"
+            description: >-
+              Check journalctl -u hardware-metrics@ipmi.service, /dev/ipmi0 and
+              ipmi-sensors --output-sensor-state for PSU, redundancy, fan and temperature data.
+
+        # Check each chip against its own kernel limit (100 C NIC, 101 C
+        # CPU). Collapse sibling cores and filter out brief thermal spikes.
+        - alert: ProxmoxChipTemperatureCritical
+          expr: >-
+            max by (instance, chip) (
+              node_hwmon_temp_celsius{job="proxmox",instance="pve01"}
+              >= node_hwmon_temp_crit_celsius{job="proxmox",instance="pve01"}
+            )
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: 'pve01 {{`{{ $labels.chip }}`}} reached {{`{{ $value }}`}} °C'
+            description: >-
+              Check the chip in node_hwmon_chip_names and fan speeds in ipmi-sensors.
+              Reduce load and check for blocked airflow.
+
+        # Controller counters include the DIMM events. Summing csrows too
+        # would double count. Only page on new corrections, but keep any
+        # uncorrectable error visible until the controller counter resets.
+        - alert: ProxmoxMemoryCorrectedErrors
+          expr: increase(node_edac_correctable_errors_total{job="proxmox",instance="pve01"}[1h]) > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: 'New corrected memory errors on pve01 controller {{`{{ $labels.controller }}`}}'
+            description: >-
+              Check journalctl -k for EDAC events and match the reported DIMM
+              to the iDRAC memory inventory.
+
+        - alert: ProxmoxMemoryUncorrectableErrors
+          expr: node_edac_uncorrectable_errors_total{job="proxmox",instance="pve01"} > 0
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: 'Uncorrectable memory error on pve01 controller {{`{{ $labels.controller }}`}}'
+            description: >-
+              Inspect the EDAC kernel log and iDRAC memory events immediately.
+              Identify the DIMM and plan a safe shutdown for replacement.
+
+        # Catch a missing EDAC driver or coretemp module after kernel changes.
+        - alert: ProxmoxHardwareMetricsMissing
+          expr: >-
+            up{job="proxmox",instance="pve01"} == 1
+            unless on (job, instance) (
+              count by (job, instance) (node_edac_correctable_errors_total{job="proxmox"}) >= 4
+              and count by (job, instance) (node_edac_uncorrectable_errors_total{job="proxmox"}) >= 4
+              and count by (job, instance) (
+                node_hwmon_temp_celsius{job="proxmox",chip=~"platform_coretemp_.*",sensor="temp1"}
+                and node_hwmon_temp_crit_celsius{job="proxmox"}
+              ) >= 2
+            )
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Missing EDAC or CPU temperature data on pve01"
+            description: >-
+              Check node_exporter edac and hwmon collector success and the skx_edac
+              and coretemp modules. Expect four controllers and two CPU packages.
