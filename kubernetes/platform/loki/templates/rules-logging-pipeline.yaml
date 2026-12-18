@@ -1,0 +1,41 @@
+# LogQL alert on the Loki ruler itself (wiring and conventions: the ruler
+# comment in ../values.yaml).
+#
+# One rules ConfigMap that doesn't parse makes the ruler fail to list ALL of
+# the tenant's rule files. Until Loki restarts it keeps evaluating the rules
+# it loaded earlier (so this rule still runs and can report it); after a
+# restart nothing loads at all, which LokiRulerNoRules in
+# monitoring/templates/security-alerts.yaml catches from Prometheus. No
+# ruler metric shows the first case, hence a log-based rule. Verified
+# against Loki 3.6.5 with a deliberately broken file.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: loki-rules-logging-pipeline
+  namespace: loki
+  labels:
+    loki_rule: "1"
+data:
+  logging-pipeline.yaml: |
+    groups:
+      - name: loki-ruler
+        rules:
+          # Logged every poll_interval (1m) while the file is broken:
+          #   msg="unable to list rules" err="... namespace <file>: error parsing ..."
+          - alert: LokiRuleFileInvalid
+            expr: |
+              sum by (file) (
+                count_over_time({namespace="loki", container="loki"} |= "unable to list rules"
+                  | regexp `namespace (?P<file>[^:\s]+): ` [10m])
+              ) > 0
+            for: 5m
+            labels:
+              severity: warning
+              namespace: loki
+            annotations:
+              summary: "Loki rules file {{`{{ $labels.file }}`}} does not parse"
+              description: >-
+                New or changed LogQL alerts are not loaded, and after the next
+                Loki restart none will be. Fix the ConfigMap in
+                kubernetes/platform/loki/templates/; the loki-0 log line has
+                the parse error.

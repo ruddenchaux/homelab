@@ -9,7 +9,42 @@ loki:
       type: filesystem
       filesystem:
         chunks_directory: /var/loki/chunks
-        rules_directory: /var/loki/rules
+        # Loki copies common.storage into the ruler's local store, so this
+        # must agree with rulerConfig.storage.local.directory below.
+        rules_directory: /rules
+    # LogQL alerting rules (the ruler runs inside the SingleBinary, target=all).
+    #
+    # Convention for adding rules (all of it is required):
+    #   - a ConfigMap in kubernetes/platform/loki/templates/rules-<topic>.yaml
+    #   - namespace `loki`, label `loki_rule: "1"`
+    #   - one data key `<topic>.yaml` holding a standard rules file:
+    #     `groups: [{name, rules: [{alert, expr (LogQL), for, labels, annotations}]}]`
+    #   - every alert carries `severity` and `summary` + `description`
+    #   - templates are Helm-rendered: write {{`{{ $labels.x }}`}} for Prometheus templating
+    #   - one file that doesn't parse stops the ruler loading ANY file (alerts
+    #     LokiRuleFileInvalid / LokiRulerNoRules), so check new rules first
+    #
+    # How it is wired: the chart's k8s-sidecar (`sidecar.rules`) copies every
+    # ConfigMap labelled `loki_rule` in this namespace into sidecar.rules.folder.
+    # With auth_enabled: false every rule belongs to tenant `fake`, and the local
+    # ruler store expects <directory>/<tenant>/<file>, hence directory /rules and
+    # sidecar folder /rules/fake. The ruler re-reads the directory every
+    # poll_interval (1m), so a new ConfigMap goes live without a restart.
+    #
+    # Firing alerts go straight to the kube-prometheus-stack Alertmanager, so
+    # they share its routing and the Telegram receiver with the PromQL alerts.
+    # Ruler health (evaluation failures, notification errors) is alerted on in
+    # kubernetes/platform/monitoring/templates/security-alerts.yaml.
+    rulerConfig:
+      storage:
+        type: local
+        local:
+          directory: /rules
+      # Chart default, on the PVC: pending/firing state survives a restart.
+      wal:
+        dir: /var/loki/ruler-wal
+      alertmanager_url: http://monitoring-kube-prometheus-alertmanager.monitoring.svc:9093
+      enable_api: true
     # Retention: the compactor deletes chunks older than retention_period.
     # Without this Loki keeps everything forever.
     compactor:
@@ -42,6 +77,22 @@ loki:
     replicas: 0
   backend:
     replicas: 0
+  # See the ruler comment above: tenant `fake` lives in a subfolder of the
+  # ruler's local directory.
+  sidecar:
+    rules:
+      folder: /rules/fake
+  # Prometheus scrapes Loki (job loki/loki) and loki-canary, which the logging
+  # pipeline and ruler-health alerts in monitoring/templates/security-alerts.yaml
+  # depend on. `release: monitoring` is what kube-prometheus-stack selects on.
+  monitoring:
+    serviceMonitor:
+      enabled: true
+      labels:
+        release: monitoring
+      # Only for the deprecated Grafana Agent operator, which isn't installed.
+      metricsInstance:
+        enabled: false
   chunksCache:
     enabled: false
   resultsCache:
