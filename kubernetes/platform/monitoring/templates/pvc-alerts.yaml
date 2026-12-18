@@ -1,0 +1,60 @@
+# local-path has no quota. media-library already holds over 2 TiB against
+# a 400 GiB request. Compare each directory's growth with the free space on
+# its worker, leaving actual disk and ZFS pool exhaustion to their own rules.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: pvc-usage-alerts
+  namespace: monitoring
+  labels:
+    release: monitoring
+spec:
+  groups:
+    - name: local-path-pvcs
+      rules:
+        # du -sb reports apparent bytes every 5m. Warn with a week to act
+        # only if the trend persists for a whole regression window so one
+        # large copy or short transcode doesn't page.
+        - alert: LocalPathPVCGrowingFast
+          expr: |
+            deriv(pvc_usage_bytes{job="node-exporter"}[6h]) * 7 * 86400
+              > on (instance) group_left
+                node_filesystem_avail_bytes{job="node-exporter",mountpoint="/data/local-path-provisioner"}
+          for: 6h
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{`{{ $labels.exported_namespace }}`}}/{{`{{ $labels.pvc }}`}} could fill its worker disk within a week"
+            description: >-
+              Check df -h /data/local-path-provisioner on {{`{{ $labels.instance }}`}}
+              and inspect the claim for runaway writes. The disk is shared and the PVC request is advisory.
+
+        # A dead exporter leaves a perfectly scrapeable file behind. Match
+        # each bound local-path claim to a fresh scan AND a backing disk.
+        # node-exporter renames the script's namespace to exported_namespace.
+        # Allow three missed scans plus rollout time, then send one alert
+        # even if a whole worker's claims disappear together.
+        - alert: LocalPathPVCMetricsMissing
+          expr: |
+            count(
+              kube_persistentvolumeclaim_info{storageclass="local-path",volumename!=""}
+              unless on (namespace, persistentvolumeclaim)
+              label_replace(
+                label_replace(
+                  pvc_usage_bytes{job="node-exporter"}
+                  and on (instance) (time() - node_textfile_mtime_seconds{job="node-exporter",file="/var/lib/node_exporter/textfile_collector/pvc_usage_bytes.prom"} < 900)
+                  and on (instance) node_filesystem_avail_bytes{job="node-exporter",mountpoint="/data/local-path-provisioner"},
+                  "namespace", "$1", "exported_namespace", "(.+)"
+                ),
+                "persistentvolumeclaim", "$1", "pvc", "(.+)"
+              )
+            ) > 0
+            or absent(kube_persistentvolumeclaim_info{storageclass="local-path"})
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Local-path PVC usage monitoring is incomplete"
+            description: >-
+              Compare kubectl get pvc -A with pvc_usage_bytes. Check pvc-usage-exporter
+              pods, node_textfile_mtime_seconds, worker mounts and kube-state-metrics.

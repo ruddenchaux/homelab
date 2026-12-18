@@ -1,0 +1,161 @@
+# Keep job="proxmox" for dashboards and ProxmoxMetricsMissing. The chart's
+# node-exporter rules target the guests. Pool health and capacity (including
+# the ZFS root) already have their own rules in proxmox-alerts.yaml.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: proxmox-host-alerts
+  namespace: monitoring
+  labels:
+    release: monitoring
+spec:
+  groups:
+    - name: proxmox-host
+      rules:
+        # ZFS datasets share free space and allocate inodes dynamically.
+        # Watch independent writable limits (/etc/pve and /tmp today).
+        # Ignore zero-sized pseudo filesystems and short-lived temp files.
+        - alert: ProxmoxFilesystemSpaceLow
+          expr: |
+            node_filesystem_avail_bytes{job="proxmox",fstype!="zfs"}
+              / (node_filesystem_size_bytes{job="proxmox"} > 0) < 0.10
+            and node_filesystem_readonly{job="proxmox"} == 0
+          for: 30m
+          labels:
+            severity: warning
+          annotations:
+            summary: "pve01 has under 10% space available on {{`{{ $labels.mountpoint }}`}}"
+            description: >-
+              Check df -hT and identify what is growing. For /etc/pve check
+              pmxcfs and cluster configuration size before removing anything.
+
+        - alert: ProxmoxFilesystemInodesLow
+          expr: |
+            node_filesystem_files_free{job="proxmox",fstype!="zfs"}
+              / (node_filesystem_files{job="proxmox"} > 0) < 0.10
+            and node_filesystem_readonly{job="proxmox"} == 0
+          for: 30m
+          labels:
+            severity: warning
+          annotations:
+            summary: "pve01 has under 10% free inodes on {{`{{ $labels.mountpoint }}`}}"
+            description: >-
+              Check df -i and look for directories accumulating small files
+              on {{`{{ $labels.mountpoint }}`}}.
+
+        # MemAvailable accounts for reclaimable cache. Leave about 9 GiB
+        # on this 96 GiB host for guest bursts and ZFS.
+        - alert: ProxmoxMemoryLow
+          expr: |
+            node_memory_MemAvailable_bytes{job="proxmox"}
+              / node_memory_MemTotal_bytes{job="proxmox"} < 0.10
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: "pve01 has under 10% available memory"
+            description: Check free -h, guest memory use and ZFS ARC size before starting more VMs.
+
+        # Even one kill can take down a VM. Keep the event visible across
+        # several scrapes without waiting for another kill.
+        - alert: ProxmoxOOMKill
+          expr: increase(node_vmstat_oom_kill{job="proxmox"}[10m]) > 0
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "The pve01 kernel killed a process under memory pressure"
+            description: Check journalctl -k for the OOM victim and verify all VMs are running with qm list.
+
+        # One notification for CPU saturation or a queue of runnable/blocked
+        # tasks exceeding the logical CPU count. Allow short guest bursts.
+        - alert: ProxmoxHostOverloaded
+          expr: |
+            avg by (instance) (rate(node_cpu_seconds_total{job="proxmox",mode="idle"}[10m])) < 0.10
+            or
+            max by (instance) (node_load15{job="proxmox"})
+              > count by (instance) (node_cpu_seconds_total{job="proxmox",mode="idle"})
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: "pve01 has sustained high CPU usage or load"
+            description: Check top for busy guests and zpool iostat for blocked disk I/O.
+
+        # nic0 is the only connected trunk. Collapse its bridge and management
+        # VLAN into one incident. A complete loss of reachability falls back
+        # to ProxmoxMetricsMissing and the off-site Watchdog check.
+        - alert: ProxmoxLinkDown
+          expr: |
+            min by (instance) (node_network_up{job="proxmox",device=~"nic0|vmbr0|vmbr0[.]10"}) == 0
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: "pve01 uplink or management bridge is down"
+            description: Check ip -br link for nic0, vmbr0 and vmbr0.10, then the switch port and cable.
+
+        # A sustained error per second on a normally clean link merits
+        # inspection. Count physical errors once, excluding virtual ports.
+        - alert: ProxmoxNetworkErrors
+          expr: |
+            rate(node_network_receive_errs_total{job="proxmox",device="nic0"}[5m])
+              + rate(node_network_transmit_errs_total{job="proxmox",device="nic0"}[5m]) > 1
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "pve01 nic0 is seeing over one packet error per second"
+            description: Check ip -s link show nic0, ethtool -S nic0 and switch counters for cable or port faults.
+
+        # Allow time to acquire a source after boot or a WAN interruption.
+        - alert: ProxmoxClockUnsynchronised
+          expr: node_timex_sync_status{job="proxmox"} == 0
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: "pve01 clock has been unsynchronised for 15 minutes"
+            description: Check timedatectl and chronyc sources -v for unreachable NTP sources.
+
+        # Prometheus runs on this host too. A recent boot catches the event
+        # even if no pre-reboot sample survives the outage.
+        - alert: ProxmoxHostRebooted
+          expr: time() - node_boot_time_seconds{job="proxmox"} < 3600
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "pve01 rebooted within the last hour"
+            description: If unplanned, check journalctl -b -1 -e and the iDRAC event log for power or hardware faults.
+
+        # Give transient failures time to recover before paging per unit.
+        - alert: ProxmoxSystemdUnitFailed
+          expr: node_systemd_unit_state{job="proxmox",state="failed"} == 1
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "pve01 systemd unit {{`{{ $labels.name }}`}} failed"
+            description: Check systemctl status {{`{{ $labels.name }}`}} and its journal on pve01.
+
+        # A successful scrape can hide a disabled or broken collector.
+        # Require all ten used above and the three expected link names.
+        # ProxmoxMetricsMissing handles complete scrape loss after 15m.
+        - alert: ProxmoxHostMetricsIncomplete
+          expr: |
+            up{job="proxmox"} == 1
+            unless on (instance) (
+              count by (instance) (
+                node_scrape_collector_success{job="proxmox",collector=~"cpu|filesystem|loadavg|meminfo|netclass|netdev|stat|systemd|timex|vmstat"} == 1
+              ) == 10
+              and count by (instance) (node_network_up{job="proxmox",device=~"nic0|vmbr0|vmbr0[.]10"}) == 3
+            )
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: "pve01 host metrics are incomplete"
+            description: >-
+              Check node_scrape_collector_success, prometheus-node-exporter flags and
+              ip -br link for a missing collector or renamed uplink.
