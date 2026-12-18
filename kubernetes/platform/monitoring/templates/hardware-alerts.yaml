@@ -174,10 +174,13 @@ spec:
               Check inlet, exhaust and CPU sensors with ipmi-sensors immediately.
               Verify all fans are running and reduce load.
 
+        # Entity Presence is excluded: on this 12LFF chassis the absent
+        # backplanes (Presence, BP0/BP2 Presence) permanently read Critical
+        # "Entity Absent", which is the normal hardware layout, not a fault.
         - alert: BmcSensorAbnormal
           expr: >-
-            bmc_sensor_state{job="proxmox",instance="pve01"} == 1
-            or bmc_sensor_state{job="proxmox",instance="pve01",type!~"Power Supply|Power Unit|Fan|Cooling Device|Temperature"} == 2
+            bmc_sensor_state{job="proxmox",instance="pve01",type!="Entity Presence"} == 1
+            or bmc_sensor_state{job="proxmox",instance="pve01",type!~"Power Supply|Power Unit|Fan|Cooling Device|Temperature|Entity Presence"} == 2
           for: 15m
           labels:
             severity: warning
@@ -189,13 +192,15 @@ spec:
 
         # Empty SDR output can still exit successfully. Require usable
         # readings for each critical class, including both power supplies.
+        # No redundancy sensor is required: Dell's "PS Redundancy" reads N/A
+        # through FreeIPMI (checked live 2026-12-18). Redundancy loss still
+        # shows as a Critical per-PSU "Status" sensor (BmcPowerSupplyFault).
         - alert: BmcMetricsMissing
           expr: >-
             up{job="proxmox",instance="pve01"} == 1
             unless on (job, instance) (
               time() - bmc_last_success_timestamp_seconds{job="proxmox"} < 900
               and on (job, instance) (count by (job, instance) (bmc_sensor_state{job="proxmox",type="Power Supply",sensor!~"(?i).*redundan.*"}) >= 2)
-              and on (job, instance) bmc_sensor_state{job="proxmox",type=~"Power Supply|Power Unit",sensor=~"(?i).*redundan.*"}
               and on (job, instance) bmc_sensor_state{job="proxmox",type="Fan"}
               and on (job, instance) bmc_sensor_state{job="proxmox",type="Temperature"}
             )
@@ -206,7 +211,7 @@ spec:
             summary: "Missing or stale BMC sensors on pve01"
             description: >-
               Check journalctl -u hardware-metrics@ipmi.service, /dev/ipmi0 and
-              ipmi-sensors --output-sensor-state for PSU, redundancy, fan and temperature data.
+              ipmi-sensors --output-sensor-state for PSU, fan and temperature data.
 
         # Check each chip against its own kernel limit (100 C NIC, 101 C
         # CPU). Collapse sibling cores and filter out brief thermal spikes.
