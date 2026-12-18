@@ -78,6 +78,16 @@ crowdsec:
         memory: 128Mi
       limits:
         memory: 512Mi
+    # Scraped for CrowdSec health alerts (monitoring/templates/security-alerts.yaml):
+    # LAPI up, bouncer polling (cs_lapi_bouncer_requests_total) and agent
+    # heartbeats (cs_lapi_machine_requests_total). `release: monitoring` is
+    # what kube-prometheus-stack's serviceMonitorSelector matches.
+    metrics:
+      enabled: true
+      serviceMonitor:
+        enabled: true
+        additionalLabels:
+          release: monitoring
 
   agent:
     # Traefik runs on every node, control plane included, so the agent must too.
@@ -115,6 +125,14 @@ crowdsec:
           firix/authentik
       - name: PARSERS
         value: crowdsecurity/whitelists
+    # One target per agent pod; cs_parser_hits_ok_total shows whether the
+    # Traefik access log is still being read and parsed.
+    metrics:
+      enabled: true
+      serviceMonitor:
+        enabled: true
+        additionalLabels:
+          release: monitoring
     resources:
       requests:
         cpu: 50m

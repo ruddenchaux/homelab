@@ -1,0 +1,317 @@
+# Alerts for the things that protect us failing silently: CrowdSec stops
+# banning, ArgoCD stops reconciling, or the log pipeline that every LogQL
+# security alert depends on stops delivering.
+#
+# The LogQL alerts themselves (failed logins, Authentik changes) live in
+# kubernetes/platform/loki/templates/rules-*.yaml and are evaluated by the
+# Loki ruler; the logging-pipeline group below watches that ruler.
+#
+# Scrape targets behind these rules:
+#   crowdsec-service, crowdsec-agent-service  kubernetes/platform/crowdsec/values.yaml
+#   argocd-application-controller-metrics     kubernetes/platform/argocd/values.yaml
+#   alloy-logs, alloy-events                  kubernetes/platform/alloy/values.yaml
+#   loki/loki                                 kubernetes/platform/loki/values.yaml
+#
+# The `release: monitoring` label is required: kube-prometheus-stack's
+# ruleSelector matches on it, and without it these rules are ignored.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: security-alerts
+  namespace: monitoring
+  labels:
+    release: monitoring
+spec:
+  groups:
+    - name: crowdsec
+      rules:
+        # No LAPI: agents can't report attacks and bouncers get no new bans.
+        - alert: CrowdSecLAPIDown
+          expr: up{job="crowdsec-service", namespace="crowdsec"} == 0
+          for: 10m
+          labels:
+            severity: critical
+          annotations:
+            summary: "CrowdSec LAPI is down"
+            description: >-
+              No new bans reach Traefik. Check `kubectl -n crowdsec get pods`
+              and the crowdsec-lapi logs.
+
+        # Each Traefik pod's bouncer plugin polls /v1/decisions/stream (about
+        # every 30s; one series per pod IP). Comparing the number of polling
+        # bouncers with ready Traefik pods survives pod restarts, which
+        # leave the old pod IP's counter behind. A node whose bouncer stopped
+        # polling serves with stale bans; if it holds the 10.30.0.200 L2
+        # lease, that is all public traffic.
+        - alert: CrowdSecBouncerNotPolling
+          expr: |
+            (count(rate(cs_lapi_bouncer_requests_total{route="/v1/decisions/stream"}[10m]) > 0) or on() vector(0))
+              < on() sum(kube_daemonset_status_number_ready{namespace="traefik", daemonset="traefik"})
+          for: 15m
+          labels:
+            severity: warning
+            namespace: crowdsec
+          annotations:
+            summary: "Only {{`{{ $value }}`}} Traefik bouncers are polling CrowdSec for decisions"
+            description: >-
+              Some Traefik pods no longer fetch bans. Check the Traefik pod
+              logs for the crowdsec-bouncer plugin and that the
+              crowdsec-bouncer secret still holds a key LAPI accepts
+              (`cscli bouncers list` in the crowdsec-lapi pod).
+
+        # Agents heartbeat to LAPI about once a minute. Counting heartbeats
+        # (rather than scrape targets) also catches an agent stuck in Init,
+        # e.g. the "machine already exist" loop after a node reboot.
+        - alert: CrowdSecAgentsNotReporting
+          expr: |
+            (count(rate(cs_lapi_machine_requests_total{route="/v1/heartbeat", machine=~"crowdsec-agent-.*"}[10m]) > 0) or on() vector(0))
+              < on() sum(kube_daemonset_status_desired_number_scheduled{namespace="crowdsec", daemonset="crowdsec-agent"})
+          for: 15m
+          labels:
+            severity: warning
+            namespace: crowdsec
+          annotations:
+            summary: "Only {{`{{ $value }}`}} CrowdSec agents are heartbeating to LAPI"
+            description: >-
+              Logs on the missing node(s) are not analysed. Check
+              `kubectl -n crowdsec get pods -o wide`; for an agent stuck in
+              Init see memory crowdsec-deployment (cscli machines delete).
+
+        # Traefik's access log is CrowdSec's main input and never goes quiet
+        # (>1500 lines per 30m at the quietest). Zero successfully parsed
+        # Traefik lines across all agents means acquisition broke or the
+        # log format no longer matches the parser: CrowdSec is blind.
+        - alert: CrowdSecNotParsingTraefik
+          expr: |
+            (sum(rate(cs_parser_hits_ok_total{source=~".*_traefik_traefik-.*"}[30m])) or on() vector(0)) == 0
+          for: 30m
+          labels:
+            severity: warning
+            namespace: crowdsec
+          annotations:
+            summary: "CrowdSec has parsed no Traefik access log lines for an hour"
+            description: >-
+              Compare cs_filesource_hits_total (lines read) with
+              cs_parser_hits_ko_total (lines rejected) for the traefik source:
+              no reads points at the acquisition config, all-KO at a log
+              format change in Traefik.
+
+        # Meta-alert: every rule above is silent while this fires.
+        - alert: CrowdSecMetricsMissing
+          expr: absent(up{job="crowdsec-service"}) or absent(up{job="crowdsec-agent-service"})
+          for: 15m
+          labels:
+            severity: critical
+            namespace: crowdsec
+          annotations:
+            summary: "CrowdSec metrics are not being scraped"
+            description: >-
+              The CrowdSec health alerts cannot fire. Check the
+              crowdsec-service and crowdsec-agent-service ServiceMonitors
+              (label release=monitoring) and that the pods are running.
+
+    - name: argocd
+      rules:
+        # Auto-synced apps have selfHeal on, so they only stay OutOfSync when
+        # syncing keeps failing or something blocks it. Unknown means ArgoCD
+        # can't even render or compare the app (a broken chart or values),
+        # which also hides every later change to it. Manual-sync apps
+        # (anysub) are only reported for Unknown.
+        - alert: ArgoCDAppOutOfSync
+          expr: |
+            argocd_app_info{sync_status="OutOfSync", autosync_enabled="true"} == 1
+              or argocd_app_info{sync_status="Unknown"} == 1
+          for: 30m
+          labels:
+            severity: warning
+          annotations:
+            summary: "ArgoCD app {{`{{ $labels.name }}`}} is {{`{{ $labels.sync_status }}`}} for 30 minutes"
+            description: >-
+              Git and the cluster disagree and self-heal hasn't fixed it.
+              `kubectl -n argocd get app {{`{{ $labels.name }}`}} -o yaml`:
+              look at status.conditions and status.operationState.message.
+
+        # Missing is normal for a minute while a new app is first created.
+        - alert: ArgoCDAppUnhealthy
+          expr: argocd_app_info{health_status=~"Degraded|Missing"} == 1
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: "ArgoCD app {{`{{ $labels.name }}`}} is {{`{{ $labels.health_status }}`}}"
+            description: >-
+              Some resource of the app is failing (crash-looping pod, failed
+              Job, PVC not bound...). The app's resource tree in the ArgoCD
+              UI shows which one.
+
+        # Auto-sync doesn't retry a failed sync of the same commit, so the
+        # first failure is often the only one: its counter series is born
+        # at 1, which increase() can't see. The second branch catches that
+        # newborn series; its `and` guard skips the first 15 minutes after
+        # Prometheus (or this scrape) starts, when every series looks new.
+        - alert: ArgoCDSyncFailed
+          expr: |
+            sum by (name, phase) (increase(argocd_app_sync_total{phase=~"Error|Failed"}[15m])) > 0
+              or
+            (
+              sum by (name, phase) (argocd_app_sync_total{phase=~"Error|Failed"}
+                unless argocd_app_sync_total{phase=~"Error|Failed"} offset 15m)
+              and on() (count(argocd_app_info offset 15m) > 0)
+            )
+          labels:
+            severity: warning
+            namespace: argocd
+          annotations:
+            summary: "ArgoCD sync of {{`{{ $labels.name }}`}} ended in {{`{{ $labels.phase }}`}}"
+            description: >-
+              `kubectl -n argocd get app {{`{{ $labels.name }}`}} -o
+              jsonpath='{.status.operationState.message}'` has the reason.
+
+        # Meta-alert: every rule above is silent while this fires.
+        - alert: ArgoCDMetricsMissing
+          expr: absent(argocd_app_info)
+          for: 15m
+          labels:
+            severity: critical
+            namespace: argocd
+          annotations:
+            summary: "ArgoCD application metrics are not being scraped"
+            description: >-
+              The ArgoCD drift alerts cannot fire. Check the
+              argocd-application-controller ServiceMonitor and the
+              argocd-application-controller-0 pod.
+
+    - name: logging-pipeline
+      rules:
+        # Each node's alloy-logs pod ships that node's pod logs; the LogQL
+        # security alerts are blind to a node whose Alloy is down.
+        - alert: AlloyDown
+          expr: up{job=~"alloy-logs|alloy-events"} == 0
+          for: 10m
+          labels:
+            severity: warning
+            namespace: alloy
+          annotations:
+            summary: "Alloy {{`{{ $labels.pod }}`}} is down"
+            description: >-
+              Logs (or, for alloy-events, Kubernetes events) from its node
+              are not reaching Loki. `kubectl -n alloy describe pod
+              {{`{{ $labels.pod }}`}}` and its logs.
+
+        # Running but sending nothing. Every node has chatty pods (Cilium,
+        # CrowdSec, kube-proxy), so 30 minutes of silence is a stuck tailer.
+        # alloy-events is left out: a quiet cluster has no events for hours.
+        - alert: AlloyNotShipping
+          expr: sum by (pod) (rate(loki_write_sent_entries_total{job="alloy-logs"}[30m])) == 0
+          for: 15m
+          labels:
+            severity: warning
+            namespace: alloy
+          annotations:
+            summary: "Alloy {{`{{ $labels.pod }}`}} has sent no log lines for 45 minutes"
+            description: >-
+              Check its logs for loki.source.file errors and that
+              /var/log/pods is mounted. Restarting the pod is safe (read
+              positions are kept on the node).
+
+        # Alloy gives up on a batch after its retries and drops it. One-off
+        # drops after a restart ("entry too far behind") are expected; the
+        # 10m window with `for: 15m` only fires on drops sustained ~25m.
+        - alert: AlloyDroppingLogs
+          expr: sum by (job, pod, reason) (increase(loki_write_dropped_entries_total[10m])) > 0
+          for: 15m
+          labels:
+            severity: warning
+            namespace: alloy
+          annotations:
+            summary: "Alloy {{`{{ $labels.pod }}`}} is dropping log lines ({{`{{ $labels.reason }}`}})"
+            description: >-
+              Lines are lost for good. ingester_error/rate_limited point at
+              Loki (its logs, limits_config in loki/values.yaml);
+              queue_is_full at Loki being unreachable.
+
+        - alert: AlloyMetricsMissing
+          expr: absent(up{job="alloy-logs"}) or absent(up{job="alloy-events"})
+          for: 15m
+          labels:
+            severity: critical
+            namespace: alloy
+          annotations:
+            summary: "Alloy metrics are not being scraped"
+            description: >-
+              The Alloy alerts above cannot fire. Check the alloy-logs and
+              alloy-events ServiceMonitors and pods.
+
+        # Loki itself down, or not scraped: either way the log-based
+        # alerts and this pipeline's own checks are blind.
+        - alert: LokiDown
+          expr: up{job="loki/loki"} == 0 or absent(up{job="loki/loki"})
+          for: 10m
+          labels:
+            severity: critical
+            namespace: loki
+          annotations:
+            summary: "Loki is down or not scraped"
+            description: >-
+              No log ingestion and no LogQL alerts (failed logins, Authentik
+              changes). Check `kubectl -n loki get pods` and the loki
+              ServiceMonitor.
+
+        # Includes loki-canary's own pushes, so zero means Loki accepts no
+        # writes at all, not just that Alloy stopped.
+        - alert: LokiNotIngesting
+          expr: sum(rate(loki_distributor_lines_received_total{job="loki/loki"}[10m])) == 0
+          for: 10m
+          labels:
+            severity: critical
+            namespace: loki
+          annotations:
+            summary: "Loki has received no log lines for 20 minutes"
+            description: >-
+              Check the loki-0 logs and its PVC (full disk stops ingestion).
+
+        # The ruler's own health. Ruler metrics only exist while Loki runs
+        # rules; LokiDown covers the scrape itself.
+        - alert: LokiRulerNoRules
+          expr: max(loki_ruler_managers_total{job="loki/loki"}) == 0
+          for: 15m
+          labels:
+            severity: critical
+            namespace: loki
+          annotations:
+            summary: "The Loki ruler has no rules loaded"
+            description: >-
+              No LogQL alert is evaluated. Usually one rules ConfigMap that
+              doesn't parse: after a Loki restart that blocks all of them.
+              Check the loki-0 logs for "unable to list rules" and the
+              loki-sc-rules sidecar logs.
+
+        - alert: LokiRulerEvaluationFailures
+          expr: sum by (rule_group) (increase(loki_prometheus_rule_evaluation_failures_total[15m])) > 0
+          for: 15m
+          labels:
+            severity: warning
+            namespace: loki
+          annotations:
+            summary: "Loki ruler group {{`{{ $labels.rule_group }}`}} keeps failing to evaluate"
+            description: >-
+              Its alerts can't fire. The loki-0 logs show the failing query
+              (usually a timeout or a limit hit).
+
+        # Errors only occur while there is something to send, so this
+        # fires when a LogQL alert is firing and can't be delivered. The
+        # PromQL path to Alertmanager is independent, so this still arrives.
+        - alert: LokiRulerNotificationsFailing
+          expr: |
+            sum(increase(loki_prometheus_notifications_errors_total[10m]))
+              + sum(increase(loki_prometheus_notifications_dropped_total[10m])) > 0
+          for: 15m
+          labels:
+            severity: critical
+            namespace: loki
+          annotations:
+            summary: "The Loki ruler can't deliver alerts to Alertmanager"
+            description: >-
+              LogQL alerts fire but never reach Telegram. Check ruler
+              alertmanager_url in loki/values.yaml and the loki-0 logs for
+              "Error sending alerts".
