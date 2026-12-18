@@ -1,0 +1,15 @@
+---
+# Ship the Proxmox host's journal + pveproxy access log to Loki with Grafana
+# Alloy. Alerts on them: kubernetes/platform/loki/templates/rules-host-access.yaml.
+#
+# Needs Loki reachable at loki.ruddenchaux.xyz (Traefik, internal allowlist).
+# Run it before the rules land, or HostJournalMissing fires for pve01.
+#
+# Usage:
+#   ansible-playbook ansible/playbooks/proxmox-alloy.yml --check --diff
+#   ansible-playbook ansible/playbooks/proxmox-alloy.yml
+
+- name: Install Grafana Alloy on Proxmox
+  hosts: proxmox
+  roles:
+    - proxmox-alloy

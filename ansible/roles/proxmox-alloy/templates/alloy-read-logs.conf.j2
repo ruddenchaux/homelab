@@ -1,0 +1,11 @@
+# {{ ansible_managed }}
+#
+# Alloy runs as the unprivileged `alloy` user but must read
+# /var/log/pveproxy/access.log (www-data:www-data, directory mode 0700).
+# CAP_DAC_READ_SEARCH bypasses read/search permission checks only: Alloy can
+# read any file but write nothing it couldn't before. Preferred over an ACL on
+# the directory, which a pve-manager upgrade's chmod would silently mask.
+[Service]
+AmbientCapabilities=CAP_DAC_READ_SEARCH
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+NoNewPrivileges=true

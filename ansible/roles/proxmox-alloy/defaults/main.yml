@@ -1,0 +1,16 @@
+---
+# Pinned so a re-run never upgrades the hypervisor's log shipper as a side
+# effect. The cluster runs grafana/alloy v1.23.0 (alloy-logs DaemonSet), but
+# apt.grafana.com only had up to 1.22.1 on 2026-12-18; bump to match when it
+# lands. List versions: apt-cache madison alloy
+proxmox_alloy_version: "1.22.1-1"
+
+# Loki through Traefik: the internal-allowlist middleware admits the
+# management VLAN (10.10.0.0/24), and pve01 resolves the name via the MikroTik
+# split-horizon DNS (10.10.0.1). Verified read-only on 2026-12-18:
+# GET /loki/api/v1/labels → 200, GET .../push → 405.
+proxmox_alloy_loki_push_url: "https://loki.ruddenchaux.xyz/loki/api/v1/push"
+
+# Value of the `host` label. The LogQL alerts in
+# kubernetes/platform/loki/templates/rules-host-access.yaml select host="pve01".
+proxmox_alloy_host_label: "{{ ansible_facts['hostname'] }}"

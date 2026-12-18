@@ -1,0 +1,9 @@
+---
+# Guarded like the service tasks: in check mode on a host without Alloy the
+# unit doesn't exist yet, and restarting it would fail the simulation.
+- name: Restart Alloy
+  ansible.builtin.systemd:
+    name: alloy
+    state: restarted
+    daemon_reload: true
+  when: proxmox_alloy_simulable | bool

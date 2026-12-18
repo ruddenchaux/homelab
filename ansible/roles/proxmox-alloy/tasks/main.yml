@@ -1,0 +1,111 @@
+---
+# Ship pve01's systemd journal and pveproxy access log to Loki, with the same
+# labels the k8s VMs use (kubernetes/platform/alloy/values.yaml). Feeds the
+# SSH / Proxmox UI login alerts in
+# kubernetes/platform/loki/templates/rules-host-access.yaml.
+
+# Check mode can't add the APT repo, so it can't install Alloy either; every
+# task that needs the package or its unit is skipped there when Alloy is not
+# installed yet (it then only shows the repo, key and config changes).
+- name: Check whether Alloy is already installed
+  ansible.builtin.command: dpkg-query -W -f=${Version} alloy
+  register: proxmox_alloy_installed
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Decide whether install/service steps can run
+  ansible.builtin.set_fact:
+    proxmox_alloy_simulable: "{{ not ansible_check_mode or proxmox_alloy_installed.rc == 0 }}"
+
+- name: Note what check mode skips
+  ansible.builtin.debug:
+    msg: >-
+      Check mode and Alloy is not installed: skipping the package install and
+      the service start (they need the Grafana repo to really exist).
+  when: not (proxmox_alloy_simulable | bool)
+
+- name: Ensure the APT keyrings directory exists
+  ansible.builtin.file:
+    path: /etc/apt/keyrings
+    state: directory
+    mode: "0755"
+
+# apt reads an ASCII-armored key directly when it ends in .asc: no gpg step
+- name: Install Grafana APT signing key
+  ansible.builtin.get_url:
+    url: https://apt.grafana.com/gpg.key
+    dest: /etc/apt/keyrings/grafana.asc
+    mode: "0644"
+
+- name: Add Grafana APT repository
+  ansible.builtin.deb822_repository:
+    name: grafana
+    types: deb
+    uris: https://apt.grafana.com
+    suites: stable
+    components: main
+    architectures: amd64
+    signed_by: /etc/apt/keyrings/grafana.asc
+  register: proxmox_alloy_repo
+
+- name: Update APT cache after adding the Grafana repository
+  ansible.builtin.apt:
+    update_cache: true
+  when: proxmox_alloy_repo is changed
+
+- name: Install Alloy
+  ansible.builtin.apt:
+    name: "alloy={{ proxmox_alloy_version }}"
+    state: present
+    # Same reasoning as proxmox-node-exporter: no extra packages on the
+    # hypervisor as a side effect
+    install_recommends: false
+  when: proxmox_alloy_simulable | bool
+  notify: Restart Alloy
+
+# The package's postinst creates the `alloy` user and adds it to
+# systemd-journal and adm, which covers the journal. The pveproxy log dir is
+# www-data 0700, which no group can open: the drop-in below handles that.
+- name: Ensure Alloy systemd drop-in directory exists
+  ansible.builtin.file:
+    path: /etc/systemd/system/alloy.service.d
+    state: directory
+    mode: "0755"
+
+- name: Deploy Alloy systemd drop-in (read-only access to logs)
+  ansible.builtin.template:
+    src: alloy-read-logs.conf.j2
+    dest: /etc/systemd/system/alloy.service.d/10-read-logs.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart Alloy
+
+# Only for check mode on a fresh host (lets it diff the config). No mode or
+# owner on purpose: the package's postinst sets root:alloy 0770 on every
+# install/upgrade, and this task must not fight it.
+- name: Ensure Alloy config directory exists  # noqa: risky-file-permissions
+  ansible.builtin.file:
+    path: /etc/alloy
+    state: directory
+
+- name: Deploy Alloy config
+  ansible.builtin.template:
+    src: config.alloy.j2
+    dest: /etc/alloy/config.alloy
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart Alloy
+
+- name: Flush handlers
+  ansible.builtin.meta: flush_handlers
+
+- name: Enable and start Alloy
+  ansible.builtin.systemd:
+    name: alloy
+    enabled: true
+    state: started
+    daemon_reload: true
+  when: proxmox_alloy_simulable | bool

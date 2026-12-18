@@ -1,0 +1,136 @@
+// {{ ansible_managed }}
+//
+// Grafana Alloy on the Proxmox host: ships the systemd journal and the
+// pveproxy access log to Loki. Labels match the k8s VMs' journal
+// (alloy-logs in kubernetes/platform/alloy/values.yaml), so one query and
+// one set of alert rules (kubernetes/platform/loki/templates/
+// rules-host-access.yaml) cover every host.
+
+logging {
+  level  = "info"
+  format = "logfmt"
+}
+
+// ── Loki ─────────────────────────────────────────────────────────────────────
+loki.write "default" {
+  endpoint {
+    url = "{{ proxmox_alloy_loki_push_url }}"
+
+    // Loki runs inside the cluster this host serves: a cluster or Traefik
+    // outage must not lose the host's logs. The default gives up on a batch
+    // after 10 retries (~8 min); with retries capped at 5 min apart this
+    // keeps retrying for ~2.5 h. While a batch retries, the sources block
+    // and the journal keeps the backlog on disk.
+    max_backoff_period  = "5m"
+    max_backoff_retries = 40
+  }
+}
+
+// ── systemd journal ──────────────────────────────────────────────────────────
+// sshd, pvedaemon/pveproxy (UI logins: "authentication failure; rhost=..."),
+// su, kernel, zfs-zed, pvestatd... Persistent journal in /var/log/journal.
+// Query: {job="node-journal", host="{{ proxmox_alloy_host_label }}", identifier="pvedaemon"}
+loki.source.journal "host" {
+  relabel_rules = loki.relabel.journal.rules
+  labels        = {
+    job  = "node-journal",
+    host = "{{ proxmox_alloy_host_label }}",
+  }
+  forward_to = [loki.process.journal.receiver]
+}
+
+// Keep in step with loki.relabel "journal" in kubernetes/platform/alloy/values.yaml
+loki.relabel "journal" {
+  forward_to = []
+
+  rule {
+    source_labels = ["__journal__systemd_unit"]
+    target_label  = "unit"
+  }
+  // One unit per login session / user manager: collapse them, or every SSH
+  // login would open a new stream
+  rule {
+    source_labels = ["unit"]
+    regex         = "session-[0-9]+\\.scope"
+    replacement   = "session.scope"
+    target_label  = "unit"
+  }
+  rule {
+    source_labels = ["unit"]
+    regex         = "user@[0-9]+\\.service"
+    replacement   = "user@.service"
+    target_label  = "unit"
+  }
+  // Kernel ring buffer lines carry no unit
+  rule {
+    source_labels = ["__journal__transport", "unit"]
+    separator     = ";"
+    regex         = "kernel;"
+    replacement   = "kernel"
+    target_label  = "unit"
+  }
+  // The program name (sshd-session, pvedaemon, zed...): what the alert rules
+  // select on
+  rule {
+    source_labels = ["__journal_syslog_identifier"]
+    target_label  = "identifier"
+  }
+  rule {
+    source_labels = ["__journal_priority_keyword"]
+    target_label  = "level"
+  }
+}
+
+loki.process "journal" {
+  stage.drop {
+    source = "level"
+    value  = "debug"
+  }
+  // Per-user systemd manager lifecycle, ~15 lines per SSH login; the login
+  // itself is logged by sshd-session and systemd-logind
+  stage.drop {
+    source = "unit"
+    value  = "user@.service"
+  }
+  // The two once-a-minute metric timers log Starting/Finished/Deactivated
+  // on every run: ~8,600 lines/day, two thirds of this host's journal.
+  // Failures ("Failed with result ...") are kept.
+  stage.match {
+    selector = "{unit=\"init.scope\"} |~ \"(zpool-metrics|zfs-influxdb-metrics)[.]service\" !~ \"[Ff]ail\""
+    action   = "drop"
+  }
+  forward_to = [loki.write.default.receiver]
+}
+
+// ── pveproxy access log ──────────────────────────────────────────────────────
+// The journal's "successful auth for user 'root@pam'" has no client IP; this
+// log has it ("POST /api2/json/access/ticket ... 200" = password login).
+// Readable thanks to CAP_DAC_READ_SEARCH (alloy.service.d/10-read-logs.conf).
+// Rotated daily by logrotate (rename + create): Alloy follows the new file.
+// local.file_match re-checks the path every 10s, so a file that is missing
+// when Alloy starts is picked up once it appears (a static target is not).
+local.file_match "pveproxy" {
+  path_targets = [{
+    "__path__" = "/var/log/pveproxy/access.log",
+    "job"      = "pveproxy-access",
+    "host"     = "{{ proxmox_alloy_host_label }}",
+  }]
+}
+
+loki.source.file "pveproxy" {
+  targets    = local.file_match.pveproxy.targets
+  forward_to = [loki.process.pveproxy.receiver]
+}
+
+loki.process "pveproxy" {
+  // An open UI tab polls the API every few seconds: successful GETs are
+  // ~1 line/s of noise. Logins, changes (POST/PUT/DELETE) and every error
+  // are kept.
+  stage.drop {
+    expression = "\"GET [^\"]*\" [23][0-9][0-9] "
+  }
+  stage.label_drop {
+    values = ["filename"]
+  }
+  forward_to = [loki.write.default.receiver]
+}
