@@ -1,0 +1,200 @@
+# LogQL alerts on host access: SSH, sudo/su and the Proxmox web UI.
+#
+# Data: the systemd journal of every k8s VM (alloy-logs DaemonSet,
+# kubernetes/platform/alloy/values.yaml) and of pve01, plus pve01's pveproxy
+# access log (ansible/playbooks/proxmox-alloy.yml). Both use the labels
+#   job="node-journal", host, unit, identifier (program name), level
+# and job="pveproxy-access", host="pve01".
+#
+# SSH (key-only) and the Proxmox UI (:8006) are reachable from LAN/VPN only,
+# never from the internet, so none of this happens routinely: thresholds are
+# low on purpose.
+#
+# Expected admin networks, from specs/network/topology.md + wireguard.md.
+# Each expr that needs them repeats this list (LogQL has no variables), so
+# keep every copy in step:
+#   192.168.88.0/24  Bottega VLAN 1 (dev box 192.168.88.46)
+#   10.10.0.0/24     Bottega VLAN 10, management
+#   10.20.0.0/24     Bottega VLAN 20, trusted LAN
+#   10.99.0.0/24     WireGuard overlay (road warrior, Casa)
+#   192.168.90.0/24  Casa LAN
+#   127.0.0.0/8, ::1 the host itself
+# Deliberately NOT expected: 10.30.0.0/24 (the k8s VLAN, where the
+# internet-facing workloads run) and the Cilium pod CIDR 10.0.0.0/16. A login
+# from there means something inside the cluster is using a key.
+#
+# Loaded by the Loki ruler through the chart's rules sidecar (label
+# loki_rule), which sends to the cluster Alertmanager.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: loki-rules-host-access
+  namespace: loki
+  labels:
+    loki_rule: "1"
+data:
+  host-access.yaml: |
+    groups:
+      - name: host-access
+        rules:
+          # Every successful SSH login is logged once by sshd-session
+          # ("Accepted publickey for debian from 192.168.88.46 port ...").
+          - alert: SSHLoginFromUnexpectedNetwork
+            expr: |
+              sum by (host, user, src_ip) (
+                count_over_time(
+                  {job="node-journal", identifier=~"sshd|sshd-session"}
+                    |= "Accepted "
+                    | regexp `^Accepted (?P<method>\S+) for (?P<user>\S+) from (?P<src_ip>\S+) port `
+                    | src_ip != ""
+                    | src_ip != ip("127.0.0.0/8") | src_ip != ip("::1")
+                    | src_ip != ip("192.168.88.0/24")
+                    | src_ip != ip("10.10.0.0/24")
+                    | src_ip != ip("10.20.0.0/24")
+                    | src_ip != ip("10.99.0.0/24")
+                    | src_ip != ip("192.168.90.0/24")
+                  [5m]
+                )
+              ) > 0
+            labels:
+              severity: critical
+            annotations:
+              summary: "SSH login as {{`{{ $labels.user }}`}} on {{`{{ $labels.host }}`}} from {{`{{ $labels.src_ip }}`}}"
+              description: >-
+                A key was accepted from outside the admin networks. If it was
+                not you: check who is on the host (`who`, `last`) and its
+                journal in Grafana ({job="node-journal",
+                host="{{`{{ $labels.host }}`}}"}), and find which machine owns
+                {{`{{ $labels.src_ip }}`}}.
+
+          # Key-only SSH, so a failure is a wrong key, an unknown user or a
+          # scanner. One line per attempt: "Connection closed by|Disconnected
+          # from (invalid|authenticating) user ...", "Failed <method> for ..."
+          # or "maximum authentication attempts exceeded". 5 in 10 minutes from
+          # one source is more than a misconfigured client retrying once.
+          - alert: SSHAuthFailureBurst
+            expr: |
+              sum by (host, src_ip) (
+                count_over_time(
+                  {job="node-journal", identifier=~"sshd|sshd-session"}
+                    |~ "user|Failed|maximum authentication"
+                    | regexp `(?:(?:Connection closed by|Disconnected from) (?:invalid|authenticating) user \S* ?|Failed \S+ for (?:invalid user )?\S+ from |maximum authentication attempts exceeded for (?:invalid user )?\S+ from )(?P<src_ip>[0-9a-fA-F.:]+) port \d+`
+                    | src_ip != ""
+                  [10m]
+                )
+              ) >= 5
+            labels:
+              severity: warning
+            annotations:
+              summary: "{{`{{ $value }}`}} failed SSH logins on {{`{{ $labels.host }}`}} from {{`{{ $labels.src_ip }}`}} in 10m"
+              description: >-
+                Find which machine owns {{`{{ $labels.src_ip }}`}}: a client
+                offering the wrong key, or something scanning the LAN. Lines:
+                {job="node-journal", host="{{`{{ $labels.host }}`}}",
+                identifier="sshd-session"}.
+
+          # sudo is passwordless for `debian` on the k8s VMs and pve01 has no
+          # sudo (root logins), so no human types a sudo password anywhere:
+          # any failure is a non-sudoer or something probing. su covers pve01.
+          - alert: SudoAuthFailure
+            expr: |
+              sum by (host, identifier) (
+                count_over_time(
+                  {job="node-journal", identifier=~"sudo|su"}
+                    |~ "authentication failure|incorrect password attempt|NOT in sudoers|NOT authorized|FAILED SU"
+                  [15m]
+                )
+              ) > 0
+            labels:
+              severity: warning
+            annotations:
+              summary: "{{`{{ $labels.identifier }}`}} authentication failure on {{`{{ $labels.host }}`}}"
+              description: >-
+                Check which user and command in {job="node-journal",
+                host="{{`{{ $labels.host }}`}}",
+                identifier="{{`{{ $labels.identifier }}`}}"}: a service account
+                calling sudo it is not allowed, or someone on the host trying.
+
+          # pvedaemon logs "authentication failure; rhost=::ffff:<ip>
+          # user=<user> msg=..." for every failed web UI / API ticket login.
+          # 1-2 are typos; 3 in 10 minutes from one source is guessing.
+          - alert: ProxmoxUIAuthFailureBurst
+            expr: |
+              sum by (host, src_ip) (
+                count_over_time(
+                  {job="node-journal", host="pve01", identifier=~"pvedaemon|pveproxy"}
+                    |= "authentication failure"
+                    | regexp `rhost=(?:::ffff:)?(?P<src_ip>\S+) user=(?P<user>\S+)`
+                  [10m]
+                )
+              ) >= 3
+            labels:
+              severity: warning
+            annotations:
+              summary: "{{`{{ $value }}`}} failed Proxmox UI logins from {{`{{ $labels.src_ip }}`}} in 10m"
+              description: >-
+                Someone is guessing passwords on https://10.10.0.2:8006. The
+                tried usernames are in {job="node-journal", host="pve01",
+                identifier="pvedaemon"} |= "authentication failure". Find which
+                machine owns {{`{{ $labels.src_ip }}`}}.
+
+          # The journal's "successful auth for user 'root@pam'" line has no
+          # client IP, so this uses pveproxy's access log: a 200 on the ticket
+          # endpoint is a successful password login (API tokens, used by
+          # Terraform/Packer, never hit it). The UI also renews its ticket here
+          # every ~15 min, which only repeats an already-alerted source.
+          - alert: ProxmoxLoginFromUnexpectedNetwork
+            expr: |
+              sum by (host, src_ip) (
+                count_over_time(
+                  {job="pveproxy-access", host="pve01"}
+                    |= "/access/ticket"
+                    | regexp `^(?:::ffff:)?(?P<src_ip>\S+) \S+ \S+ \[[^\]]*\] "POST /api2/(?:json|extjs)/access/ticket[^"]*" (?P<status>\d{3}) `
+                    | status = "200"
+                    | src_ip != ip("127.0.0.0/8") | src_ip != ip("::1")
+                    | src_ip != ip("192.168.88.0/24")
+                    | src_ip != ip("10.10.0.0/24")
+                    | src_ip != ip("10.20.0.0/24")
+                    | src_ip != ip("10.99.0.0/24")
+                    | src_ip != ip("192.168.90.0/24")
+                  [5m]
+                )
+              ) > 0
+            labels:
+              severity: critical
+            annotations:
+              summary: "Proxmox UI login from unexpected network {{`{{ $labels.src_ip }}`}}"
+              description: >-
+                A password login to https://10.10.0.2:8006 succeeded from
+                outside the admin networks. If it was not you: change the
+                password, check Datacenter > Permissions and Tasks for changes,
+                and which user it was in {job="node-journal", host="pve01",
+                identifier="pvedaemon"} |= "successful auth".
+
+      # Meta-alert: the alerts above go silent if a host stops shipping its
+      # journal (Alloy down, Loki push failing). Every host runs cron.hourly,
+      # which logs ~3 lines an hour, so any host is never quiet for a full
+      # hour. absent_over_time can't group by a label, hence one term per
+      # host: add a line here when a node is added.
+      - name: host-access-meta
+        interval: 5m
+        rules:
+          - alert: HostJournalMissing
+            expr: |
+              absent_over_time({job="node-journal", host="pve01"}[1h])
+                or absent_over_time({job="node-journal", host="k8s-ctrl-01"}[1h])
+                or absent_over_time({job="node-journal", host="k8s-worker-01"}[1h])
+                or absent_over_time({job="node-journal", host="k8s-worker-02"}[1h])
+                or absent_over_time({job="node-journal", host="k8s-worker-03"}[1h])
+                or absent_over_time({job="node-journal", host="k8s-worker-04"}[1h])
+            for: 15m
+            labels:
+              severity: warning
+            annotations:
+              summary: "No journal logs from {{`{{ $labels.host }}`}} in Loki for over an hour"
+              description: >-
+                The SSH/sudo/Proxmox login alerts are blind for this host.
+                k8s VM: check the alloy-logs pod on that node
+                (kubectl -n alloy logs ds/alloy-logs). pve01: `systemctl status
+                alloy` and `journalctl -u alloy` (push errors to
+                loki.ruddenchaux.xyz), or the host itself is down.
