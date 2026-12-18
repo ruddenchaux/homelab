@@ -1,0 +1,18 @@
+{{- /*
+One Grafana dashboard ConfigMap per dashboards/*.json file.
+The JSON is loaded with .Files.Get, so it is NOT rendered by Helm: Grafana
+`{{app}}` legends and LogQL `line_format` templates need no escaping there.
+*/ -}}
+{{- range $path, $_ := .Files.Glob "dashboards/*.json" }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-dashboard-{{ base $path | trimSuffix ".json" }}
+  namespace: monitoring
+  labels:
+    grafana_dashboard: "1"
+data:
+  {{ base $path }}: |-
+{{ $.Files.Get $path | indent 4 }}
+{{- end }}

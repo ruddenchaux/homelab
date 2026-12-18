@@ -1,0 +1,171 @@
+{
+  "title": "Cluster events",
+  "uid": "cluster-events",
+  "description": "Kubernetes events kept in Loki by alloy-events (the API forgets them after ~1h). Warning events explain most restarts: OOMKilled, BackOff, Unhealthy, FailedScheduling, FailedMount.",
+  "tags": ["logs", "loki", "kubernetes"],
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": true,
+  "refresh": "",
+  "time": { "from": "now-24h", "to": "now" },
+  "timepicker": {},
+  "links": [
+    {
+      "title": "Logs",
+      "type": "link",
+      "url": "/d/logs",
+      "icon": "dashboard",
+      "keepTime": true,
+      "includeVars": false
+    }
+  ],
+  "templating": {
+    "list": [
+      {
+        "name": "lokiDs",
+        "type": "datasource",
+        "pluginId": "loki",
+        "query": "loki",
+        "refresh": 1,
+        "hide": 2
+      },
+      {
+        "name": "namespace",
+        "label": "Namespace",
+        "type": "query",
+        "datasource": { "type": "loki", "uid": "${lokiDs}" },
+        "query": { "qryType": 1, "label": "namespace", "stream": "{job=\"integrations/kubernetes/eventhandler\"}", "refId": "LokiVariableQueryEditor-VariableQuery" },
+        "definition": "label_values({job=\"integrations/kubernetes/eventhandler\"}, namespace)",
+        "refresh": 2,
+        "sort": 1,
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".+",
+        "current": { "selected": true, "text": ["All"], "value": ["$__all"] }
+      },
+      {
+        "name": "type",
+        "label": "Type",
+        "type": "custom",
+        "query": "Warning,Normal",
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": { "selected": true, "text": ["Warning"], "value": ["Warning"] },
+        "options": []
+      },
+      {
+        "name": "search",
+        "label": "Search (regex, case-insensitive)",
+        "type": "textbox",
+        "query": "",
+        "current": { "selected": false, "text": "", "value": "" }
+      }
+    ]
+  },
+  "annotations": { "list": [] },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Events by reason",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "datasource": { "type": "loki", "uid": "${lokiDs}" },
+      "options": {
+        "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": { "drawStyle": "bars", "fillOpacity": 80, "lineWidth": 1, "stacking": { "mode": "normal", "group": "A" } }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "queryType": "range",
+          "expr": "sum by (reason) (count_over_time({job=\"integrations/kubernetes/eventhandler\", namespace=~\"$namespace\"} |~ `(?i)$search` | logfmt | type=~\"$type\" [$__auto]))",
+          "legendFormat": "{{reason}}"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Top reasons (time range)",
+      "type": "bargauge",
+      "gridPos": { "h": 8, "w": 5, "x": 12, "y": 0 },
+      "datasource": { "type": "loki", "uid": "${lokiDs}" },
+      "options": {
+        "orientation": "horizontal",
+        "displayMode": "basic",
+        "showUnfilled": true,
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }
+      },
+      "fieldConfig": {
+        "defaults": { "unit": "short", "min": 0, "color": { "mode": "fixed", "fixedColor": "orange" } },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "queryType": "instant",
+          "expr": "topk(10, sum by (reason) (count_over_time({job=\"integrations/kubernetes/eventhandler\", namespace=~\"$namespace\"} |~ `(?i)$search` | logfmt | type=~\"$type\" [$__range])))",
+          "legendFormat": "{{reason}}"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Noisiest objects (time range)",
+      "type": "bargauge",
+      "gridPos": { "h": 8, "w": 7, "x": 17, "y": 0 },
+      "datasource": { "type": "loki", "uid": "${lokiDs}" },
+      "options": {
+        "orientation": "horizontal",
+        "displayMode": "basic",
+        "showUnfilled": true,
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }
+      },
+      "fieldConfig": {
+        "defaults": { "unit": "short", "min": 0, "color": { "mode": "fixed", "fixedColor": "red" } },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "queryType": "instant",
+          "expr": "topk(10, sum by (namespace, kind, name) (count_over_time({job=\"integrations/kubernetes/eventhandler\", namespace=~\"$namespace\"} |~ `(?i)$search` | logfmt | type=~\"$type\" [$__range])))",
+          "legendFormat": "{{namespace}} {{kind}}/{{name}}"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Events",
+      "type": "logs",
+      "gridPos": { "h": 20, "w": 24, "x": 0, "y": 8 },
+      "datasource": { "type": "loki", "uid": "${lokiDs}" },
+      "options": {
+        "showTime": true,
+        "showLabels": false,
+        "showCommonLabels": false,
+        "wrapLogMessage": true,
+        "prettifyLogMessage": false,
+        "enableLogDetails": true,
+        "enableInfiniteScrolling": true,
+        "dedupStrategy": "none",
+        "sortOrder": "Descending"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "queryType": "range",
+          "expr": "{job=\"integrations/kubernetes/eventhandler\", namespace=~\"$namespace\"} |~ `(?i)$search` | logfmt | type=~\"$type\" | line_format `{{.type | printf \"%-7s\"}} {{.reason | printf \"%-20s\"}} {{.namespace}} {{.kind}}/{{.name}}  {{.msg}}`",
+          "maxLines": 1000
+        }
+      ]
+    }
+  ]
+}

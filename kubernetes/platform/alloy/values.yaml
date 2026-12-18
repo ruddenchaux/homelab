@@ -81,14 +81,33 @@ alloy-logs:
             source_labels = ["__meta_kubernetes_pod_node_name"]
             target_label  = "node"
           }
-          // app: the plain `app` label, overridden by app.kubernetes.io/name when set
+          // app: first non-empty wins, lowest priority first (each rule overrides
+          // the previous only when its label is set):
+          //   component (kubeadm static pods) < k8s-app (coredns, kube-proxy,
+          //   crowdsec) < app < app.kubernetes.io/name, else the container name
+          rule {
+            source_labels = ["__meta_kubernetes_pod_label_component"]
+            target_label  = "app"
+          }
+          rule {
+            source_labels = ["__meta_kubernetes_pod_label_k8s_app"]
+            regex         = "(.+)"
+            target_label  = "app"
+          }
           rule {
             source_labels = ["__meta_kubernetes_pod_label_app"]
+            regex         = "(.+)"
             target_label  = "app"
           }
           rule {
             source_labels = ["__meta_kubernetes_pod_label_app_kubernetes_io_name"]
             regex         = "(.+)"
+            target_label  = "app"
+          }
+          rule {
+            source_labels = ["app", "container"]
+            separator     = ";"
+            regex         = ";(.+)"
             target_label  = "app"
           }
           rule {

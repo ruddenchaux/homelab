@@ -1,0 +1,230 @@
+{
+  "title": "Logs",
+  "uid": "logs",
+  "description": "Pod logs from Loki (shipped by Alloy). Filter by namespace / app / container / level (Kubernetes events are in the Cluster events dashboard), search with a case-insensitive regex. Orange markers = Kubernetes Warning events for the selected pods.",
+  "tags": ["logs", "loki"],
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": true,
+  "refresh": "",
+  "time": { "from": "now-1h", "to": "now" },
+  "timepicker": {},
+  "links": [
+    {
+      "title": "Cluster events",
+      "type": "link",
+      "url": "/d/cluster-events",
+      "icon": "dashboard",
+      "keepTime": true,
+      "includeVars": false
+    }
+  ],
+  "templating": {
+    "list": [
+      {
+        "name": "lokiDs",
+        "type": "datasource",
+        "pluginId": "loki",
+        "query": "loki",
+        "refresh": 1,
+        "hide": 2
+      },
+      {
+        "name": "namespace",
+        "label": "Namespace",
+        "type": "query",
+        "datasource": { "type": "loki", "uid": "${lokiDs}" },
+        "query": { "qryType": 1, "label": "namespace", "stream": "", "refId": "LokiVariableQueryEditor-VariableQuery" },
+        "definition": "label_values(namespace)",
+        "refresh": 2,
+        "sort": 1,
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".+",
+        "current": { "selected": true, "text": ["All"], "value": ["$__all"] }
+      },
+      {
+        "name": "app",
+        "label": "App",
+        "type": "query",
+        "datasource": { "type": "loki", "uid": "${lokiDs}" },
+        "query": { "qryType": 1, "label": "app", "stream": "{namespace=~\"$namespace\"}", "refId": "LokiVariableQueryEditor-VariableQuery" },
+        "definition": "label_values({namespace=~\"$namespace\"}, app)",
+        "refresh": 2,
+        "sort": 1,
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": { "selected": true, "text": ["All"], "value": ["$__all"] }
+      },
+      {
+        "name": "container",
+        "label": "Container",
+        "type": "query",
+        "datasource": { "type": "loki", "uid": "${lokiDs}" },
+        "query": { "qryType": 1, "label": "container", "stream": "{namespace=~\"$namespace\", app=~\"$app\"}", "refId": "LokiVariableQueryEditor-VariableQuery" },
+        "definition": "label_values({namespace=~\"$namespace\", app=~\"$app\"}, container)",
+        "refresh": 2,
+        "sort": 1,
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".+",
+        "current": { "selected": true, "text": ["All"], "value": ["$__all"] }
+      },
+      {
+        "name": "level",
+        "label": "Level",
+        "type": "custom",
+        "query": "critical,error,warn,info,debug,trace,unknown",
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": { "selected": true, "text": ["All"], "value": ["$__all"] },
+        "options": []
+      },
+      {
+        "name": "search",
+        "label": "Search (regex, case-insensitive)",
+        "type": "textbox",
+        "query": "",
+        "current": { "selected": false, "text": "", "value": "" }
+      }
+    ]
+  },
+  "annotations": {
+    "list": [
+      {
+        "name": "Warning events",
+        "enable": true,
+        "iconColor": "orange",
+        "datasource": { "type": "loki", "uid": "${lokiDs}" },
+        "expr": "{job=\"integrations/kubernetes/eventhandler\", namespace=~\"$namespace\"} | logfmt | type=\"Warning\" | name=~\"($app).*\"",
+        "target": {
+          "expr": "{job=\"integrations/kubernetes/eventhandler\", namespace=~\"$namespace\"} | logfmt | type=\"Warning\" | name=~\"($app).*\"",
+          "refId": "Anno"
+        },
+        "titleFormat": "{{reason}}",
+        "textFormat": "{{kind}}/{{name}}: {{msg}}",
+        "tagKeys": "reason"
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Log volume by level",
+      "type": "timeseries",
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 0 },
+      "datasource": { "type": "loki", "uid": "${lokiDs}" },
+      "options": {
+        "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": { "drawStyle": "bars", "fillOpacity": 80, "lineWidth": 1, "stacking": { "mode": "normal", "group": "A" } }
+        },
+        "overrides": [
+          { "matcher": { "id": "byName", "options": "critical" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "dark-red" } }] },
+          { "matcher": { "id": "byName", "options": "error" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "red" } }] },
+          { "matcher": { "id": "byName", "options": "warn" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "yellow" } }] },
+          { "matcher": { "id": "byName", "options": "info" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "green" } }] },
+          { "matcher": { "id": "byName", "options": "debug" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "blue" } }] },
+          { "matcher": { "id": "byName", "options": "trace" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "purple" } }] },
+          { "matcher": { "id": "byName", "options": "unknown" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "text" } }] }
+        ]
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "queryType": "range",
+          "expr": "sum by (detected_level) (count_over_time({namespace=~\"$namespace\", app=~\"$app\", container=~\"$container\"} | detected_level=~\"$level\" |~ `(?i)$search` [$__auto]))",
+          "legendFormat": "{{detected_level}}"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Log volume by app",
+      "type": "timeseries",
+      "gridPos": { "h": 7, "w": 8, "x": 12, "y": 0 },
+      "datasource": { "type": "loki", "uid": "${lokiDs}" },
+      "options": {
+        "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": { "drawStyle": "bars", "fillOpacity": 80, "lineWidth": 1, "stacking": { "mode": "normal", "group": "A" } }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "queryType": "range",
+          "expr": "sum by (app) (count_over_time({namespace=~\"$namespace\", app=~\"$app\", container=~\"$container\"} | detected_level=~\"$level\" |~ `(?i)$search` [$__auto]))",
+          "legendFormat": "{{app}}"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Errors + warnings by app (time range)",
+      "description": "Lines detected as critical/error/warn in the selected time range. Ignores the Level filter.",
+      "type": "bargauge",
+      "gridPos": { "h": 7, "w": 4, "x": 20, "y": 0 },
+      "datasource": { "type": "loki", "uid": "${lokiDs}" },
+      "options": {
+        "orientation": "horizontal",
+        "displayMode": "basic",
+        "showUnfilled": true,
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "color": { "mode": "fixed", "fixedColor": "orange" }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "queryType": "instant",
+          "expr": "topk(10, sum by (app) (count_over_time({namespace=~\"$namespace\", app=~\"$app\", container=~\"$container\"} | detected_level=~\"critical|fatal|error|warn\" |~ `(?i)$search` [$__range])))",
+          "legendFormat": "{{app}}"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Logs",
+      "type": "logs",
+      "gridPos": { "h": 22, "w": 24, "x": 0, "y": 7 },
+      "datasource": { "type": "loki", "uid": "${lokiDs}" },
+      "options": {
+        "showTime": true,
+        "showLabels": false,
+        "showCommonLabels": false,
+        "wrapLogMessage": true,
+        "prettifyLogMessage": false,
+        "enableLogDetails": true,
+        "enableInfiniteScrolling": true,
+        "dedupStrategy": "none",
+        "sortOrder": "Descending"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "queryType": "range",
+          "expr": "{namespace=~\"$namespace\", app=~\"$app\", container=~\"$container\"} | detected_level=~\"$level\" |~ `(?i)$search`",
+          "maxLines": 1000
+        }
+      ]
+    }
+  ]
+}
