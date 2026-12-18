@@ -76,9 +76,9 @@ spec:
   jobTemplate:
     spec:
       backoffLimit: 0
-      # A failed run is otherwise kept until the next failure, and keeps
-      # KubeJobFailed firing long after later runs succeed.
-      ttlSecondsAfterFinished: 604800
+      # KubeJobFailed fires after 15m and follows the failed Job even after
+      # later successes. Keep a day to investigate, until the next daily run.
+      ttlSecondsAfterFinished: 86400
       template:
         metadata:
           labels:
